@@ -176,6 +176,25 @@ def test_transitional_aliases_agree_with_the_registry():
     assert config.HISTORY_PERIOD == "5d"
 
 
+# -- the merged tables ------------------------------------------------------
+
+def test_no_module_keeps_its_own_timeframe_table():
+    """Three tables described one thing and disagreed on the default."""
+    import bars
+    import chart
+    assert not hasattr(bars, "MAX_PERIOD"), "bars.py still owns a period table"
+    assert not hasattr(bars, "TIMEFRAMES"), "bars.py still owns a timeframe table"
+    assert not hasattr(chart, "TIMEFRAMES"), "chart.py still owns a timeframe table"
+    assert not hasattr(bars, "DEFAULT_TIMEFRAME")
+    assert not hasattr(chart, "DEFAULT_TIMEFRAME")
+
+
+def test_gui_dropdown_is_a_subset_of_the_registry():
+    import chart
+    for tf in chart.TIMEFRAME_ORDER:
+        assert tf in config.TIMEFRAMES, tf
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

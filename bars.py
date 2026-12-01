@@ -26,34 +26,11 @@ import yfinance as yf
 import config
 import store
 
-# Timeframe key -> (MT5 constant name, minutes, yfinance interval, period).
-# The MT5 constant is resolved lazily so importing this module does not
-# require MetaTrader5 to be installed or a terminal to be running.
-TIMEFRAMES = {
-    "1m": ("TIMEFRAME_M1", 1, "1m", "5d"),
-    "5m": ("TIMEFRAME_M5", 5, "5m", "5d"),
-    "15m": ("TIMEFRAME_M15", 15, "15m", "5d"),
-    "30m": ("TIMEFRAME_M30", 30, "30m", "1mo"),
-    "1h": ("TIMEFRAME_H1", 60, "1h", "1mo"),
-    "4h": ("TIMEFRAME_H4", 240, "1h", "1mo"),
-    "1D": ("TIMEFRAME_D1", 1440, "1d", "6mo"),
-}
-
-DEFAULT_TIMEFRAME = "15m"
-
-# Longest history each timeframe can offer. Intraday lookback is capped by
-# the provider (60 days of 5m/15m, 730 days of 1h); daily has no cap. The
-# backtester uses these when it needs a sample big enough to judge a
-# pattern rather than the default window tuned for charting.
-MAX_PERIOD = {
-    "1m": "7d",
-    "5m": "60d",
-    "15m": "60d",
-    "30m": "60d",
-    "1h": "730d",
-    "4h": "730d",
-    "1D": "max",
-}
+# Timeframe definitions live in config.TIMEFRAMES. This module used to keep
+# its own copy (TIMEFRAMES, MAX_PERIOD, DEFAULT_TIMEFRAME) and chart.py kept
+# a third, with two different defaults; the registry removed the disagreement.
+# The MT5 constant is resolved by name through config.mt5_const_name so
+# importing this module still does not require MetaTrader5 to be installed.
 
 # Cached per-process so we probe the broker offset once, not per call.
 _broker_offset = None
@@ -147,10 +124,10 @@ def _fetch_mt5(symbol, tf, n):
     if mt5 is None or not mt5.initialize():
         return None
 
-    spec = TIMEFRAMES.get(tf)
-    if spec is None:
+    try:
+        tf_const = getattr(mt5, config.mt5_const_name(tf))
+    except (AttributeError, config.UnknownTimeframe):
         return None
-    tf_const = getattr(mt5, spec[0])
 
     resolved = resolve_symbol(mt5, preferred=symbol)
     if resolved is None:
@@ -178,13 +155,11 @@ def _fetch_mt5(symbol, tf, n):
 
 def _fetch_yfinance(symbol, tf, n, period=None):
     """Fetch from yfinance. GC=F is the only symbol yfinance serves well."""
-    spec = TIMEFRAMES.get(tf)
-    if spec is None:
-        raise ValueError(f"unknown timeframe {tf!r}")
+    interval, default_period = config.yf_args(tf)
     yf_symbol = config.PAIRS[0] if config.PAIRS else "GC=F"
 
-    df = yf.Ticker(yf_symbol).history(period=period or spec[3],
-                                      interval=spec[2], auto_adjust=False)
+    df = yf.Ticker(yf_symbol).history(period=period or default_period,
+                                      interval=interval, auto_adjust=False)
     if df is None or df.empty:
         return None
 
@@ -231,7 +206,7 @@ def _normalise(df):
     return df
 
 
-def fetch(symbol="XAUUSD", tf=DEFAULT_TIMEFRAME, n=500, prefer="mt5",
+def fetch(symbol="XAUUSD", tf=None, n=500, prefer="mt5",
           persist=True, period=None):
     """Return bars for (symbol, tf) as a UTC-indexed OHLC frame.
 
@@ -239,9 +214,10 @@ def fetch(symbol="XAUUSD", tf=DEFAULT_TIMEFRAME, n=500, prefer="mt5",
     upserted into SQLite when `persist` is set. Raises BarSourceError only
     when both sources come back empty.
 
-    `period` overrides the yfinance lookback window (see MAX_PERIOD); `n`
-    is the equivalent request for MT5. Ask for both when the caller needs
-    history rather than a chart.
+    `tf` defaults to config.DEFAULT_TIMEFRAME. `period` overrides the
+    yfinance lookback window (see config.yf_max_period); `n` is the
+    equivalent request for MT5. Ask for both when the caller needs history
+    rather than a chart.
 
     Rows are stored under the instrument that actually supplied them (the
     broker's own symbol name, or GC=F for the yfinance fallback), so spot
@@ -250,6 +226,7 @@ def fetch(symbol="XAUUSD", tf=DEFAULT_TIMEFRAME, n=500, prefer="mt5",
     Set prefer="yfinance" to force the futures feed, or "auto" to fall back
     silently. Network calls block: run off the GUI thread.
     """
+    tf = tf or config.DEFAULT_TIMEFRAME
     df, instrument = None, symbol
     if prefer == "mt5":
         try:

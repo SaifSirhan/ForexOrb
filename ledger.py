@@ -47,11 +47,11 @@ import patterns
 import store
 
 # Instrument the ledger simulates when the caller does not name one. Must
-# match the bars that are actually stored (config.PAIRS, i.e. the yfinance
+# match the bars that are actually stored (config.TARGETS, i.e. the yfinance
 # futures feed) - not spot XAUUSD. The two differ by a $5-15 basis and their
 # bars do not align, so defaulting to XAUUSD would file rows under a symbol
 # no GC=F report ever reads. Same source of truth as chart.PAIR.
-DEFAULT_SYMBOL = config.PAIRS[0] if config.PAIRS else "GC=F"
+DEFAULT_SYMBOL = config.DEFAULT_INSTRUMENT
 
 # -- fill model (all prices in instrument units, i.e. USD for gold) --------
 
@@ -854,7 +854,7 @@ def main(argv=None):
         description="Paper-trading ledger for ForexOrb pattern signals.")
     parser.add_argument("--symbol", default=DEFAULT_SYMBOL)
     parser.add_argument("--tf", default="15m",
-                        choices=sorted(bars_mod.TIMEFRAMES))
+                        choices=sorted(config.TIMEFRAMES))
     parser.add_argument("--prefer", default="mt5",
                         choices=("mt5", "yfinance"))
     parser.add_argument("--max-hold", type=int, default=MAX_HOLD_BARS)

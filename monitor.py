@@ -46,12 +46,12 @@ STATE_FILE = os.path.join(config.LOG_DIR, "monitor_state.json")
 SCAN_DIR = os.path.join(config.LOG_DIR, "scans")
 
 # Instrument label written to the scans row. The chart, the stored bars and
-# the captured image are all the yfinance futures feed (config.PAIRS[0]),
+# the captured image are all the yfinance futures feed (config.TARGETS),
 # not spot XAUUSD - so the row must say so. Spot XAUUSD and GC=F differ by a
 # $5-15 basis and their bars do not align; mislabelling one as the other
 # makes the table lie. One constant so the row dict and the INSERT cannot
 # drift apart again.
-SCAN_SYMBOL = config.PAIRS[0] if config.PAIRS else "GC=F"
+SCAN_SYMBOL = config.DEFAULT_INSTRUMENT
 
 # Bars of history RAG measures base rates over for a scan.
 RAG_LOOKBACK_BARS = 500
@@ -288,7 +288,7 @@ class Monitor(QObject):
         self._cadence_min = state["cadence_min"]
         self._paused = state["paused"]
 
-        self._tf = bars.DEFAULT_TIMEFRAME
+        self._tf = config.DEFAULT_TIMEFRAME
         self._chart_view = None
         self._on_bias = None
         self._last_bar_ts = None

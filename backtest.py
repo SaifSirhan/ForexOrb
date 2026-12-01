@@ -29,16 +29,16 @@ import patterns
 import store
 
 # Instrument the backtest replays when the caller does not name one. Must
-# match the bars that are actually stored (config.PAIRS, the yfinance
+# match the bars that are actually stored (config.TARGETS, the yfinance
 # futures feed) - not spot XAUUSD, which differs by a $5-15 basis and whose
 # bars do not align. Same source of truth as chart.PAIR and ledger.
-DEFAULT_SYMBOL = config.PAIRS[0] if config.PAIRS else "GC=F"
+DEFAULT_SYMBOL = config.DEFAULT_INSTRUMENT
 
 HORIZONS = (1, 4, 12)
 MIN_SAMPLES = 30       # below this, withhold judgement entirely
 Z_95 = 1.959964        # two-sided 95%
 MAX_FETCH = 20000      # bars MT5 is asked for on --refresh; yfinance uses
-                       # bars.MAX_PERIOD instead
+                       # config.yf_max_period instead
 
 
 def wilson_interval(successes, n, z=Z_95):
@@ -385,7 +385,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Walk-forward pattern backtest for ForexOrb.")
     parser.add_argument("--symbol", default=DEFAULT_SYMBOL)
-    parser.add_argument("--tf", default="15m", choices=sorted(bars_mod.TIMEFRAMES))
+    parser.add_argument("--tf", default="15m", choices=sorted(config.TIMEFRAMES))
     parser.add_argument("--prefer", default="mt5", choices=("mt5", "yfinance"))
     parser.add_argument("--refresh", action="store_true",
                         help="fetch the longest history available first, "
@@ -399,7 +399,7 @@ def main(argv=None):
         try:
             fresh = bars_mod.fetch(args.symbol, args.tf, n=MAX_FETCH,
                                    prefer=args.prefer,
-                                   period=bars_mod.MAX_PERIOD.get(args.tf))
+                                   period=config.yf_max_period(args.tf))
             print(f"refreshed {args.symbol} {args.tf}: {len(fresh)} bars "
                   f"({fresh.index[0]:%Y-%m-%d} -> {fresh.index[-1]:%Y-%m-%d})")
         except bars_mod.BarSourceError as exc:

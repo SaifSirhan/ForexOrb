@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
-import bars
 import config
 from events import context_line
 from rag import retrieve as rag_retrieve
@@ -43,7 +42,7 @@ CONTEXT_ROWS = 20
 # source of truth as ledger.DEFAULT_SYMBOL and monitor.SCAN_SYMBOL: the
 # yfinance futures feed the chart and the stored bars both use. Spot XAUUSD
 # is a different series and its bars do not align.
-RAG_SYMBOL = config.PAIRS[0] if config.PAIRS else "GC=F"
+RAG_SYMBOL = config.DEFAULT_INSTRUMENT
 RAG_LOOKBACK_BARS = 500
 
 SYSTEM_PROMPT = """You are a trading analysis assistant for a personal gold (GC=F / XAUUSD) alerting tool. You analyze charts and market context. You do not give financial advice.
@@ -505,16 +504,16 @@ class ChatPanel(QWidget):
         self._context_provider = provider
 
     def _tf(self):
-        """Current chart timeframe, or the bars default if unavailable.
+        """Current chart timeframe, or the registry default if unavailable.
 
         The context provider is the panel's only link to the live chart, so
         a broken one must not stop a send: fall back to the module default
         rather than raising.
         """
         try:
-            return self._context_provider()[0] or bars.DEFAULT_TIMEFRAME
+            return self._context_provider()[0] or config.DEFAULT_TIMEFRAME
         except Exception:  # noqa: BLE001 - context must never break a send
-            return bars.DEFAULT_TIMEFRAME
+            return config.DEFAULT_TIMEFRAME
 
     def set_news_text(self, text):
         """Update the news strip above the input row."""

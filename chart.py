@@ -4,7 +4,8 @@ Downloads GC=F candles for the selected timeframe and renders them as a
 lightweight-charts candlestick series (QtWebEngine backend), with the daily
 Asian session drawn as a shaded price box per day and alert markers overlaid.
 
-  TIMEFRAMES       -> ordered timeframe keys shown in the dropdown
+  TIMEFRAME_ORDER  -> ordered timeframe keys shown in the dropdown
+
   fetch_candles(tf) -> DataFrame ready for Chart.set(), on a UTC index
   build_chart(parent, chart, tf) -> draws onto an existing QtChart
 """
@@ -19,18 +20,12 @@ from lightweight_charts.widgets import QtChart
 
 import config
 
-PAIR = config.PAIRS[0] if config.PAIRS else "GC=F"
-
-# Timeframe key -> (interval, period). The 4h key is fetched as 1h and
-# resampled locally; yfinance has no native 4h interval for futures.
-TIMEFRAMES = {
-    "5m": ("5m", "5d"),
-    "15m": ("15m", "5d"),
-    "1h": ("1h", "1mo"),
-    "4h": ("1h", "1mo"),
-    "1D": ("1d", "6mo"),
-}
-DEFAULT_TIMEFRAME = "1h"
+# Dropdown order is a GUI decision; every fact about a timeframe lives in
+# config.TIMEFRAMES. The default is 1h because that is the sample the
+# measured baseline in ARCHITECTURE.md section 3 was taken on, so the chart
+# opens on the window the numbers describe.
+TIMEFRAME_ORDER = ["5m", "15m", "30m", "1h", "4h", "1D"]
+TIMEFRAME_DEFAULT = "1h"
 
 UP_COLOR = "#2fbf71"
 DOWN_COLOR = "#e5484d"
@@ -67,18 +62,18 @@ def _resample_4h(df):
     return out.dropna(subset=["Close"])
 
 
-def fetch_candles(timeframe=DEFAULT_TIMEFRAME):
+def fetch_candles(timeframe=TIMEFRAME_DEFAULT):
     """Download candles for `timeframe` on a UTC index, NaN closes dropped.
 
     Returns a DataFrame indexed by tz-aware UTC timestamps with Open/High/
     Low/Close columns. Blocking network call: run in a worker thread.
     """
-    if timeframe not in TIMEFRAMES:
+    if timeframe not in config.TIMEFRAMES:
         raise ValueError(f"unknown timeframe {timeframe!r}")
 
-    interval, period = TIMEFRAMES[timeframe]
-    df = yf.Ticker(PAIR).history(period=period, interval=interval,
-                                 auto_adjust=False)
+    interval, period = config.yf_args(timeframe)
+    df = yf.Ticker(config.DEFAULT_INSTRUMENT).history(
+        period=period, interval=interval, auto_adjust=False)
     if df is None or df.empty:
         raise ValueError("yfinance returned no rows")
 
@@ -178,7 +173,7 @@ def _mark_alerts(chart, df, alerts):
         return
 
     known = set(df.index)
-    label = config.PAIR_LABELS.get(PAIR, PAIR)
+    label = config.label(config.DEFAULT_INSTRUMENT)
     last = df.index[-1]
 
     for alert in alerts:
@@ -215,7 +210,7 @@ def draw_chart(chart, df=None, alerts_path=None):
     return len(alerts)
 
 
-def build_chart(parent, timeframe=DEFAULT_TIMEFRAME):
+def build_chart(parent, timeframe=TIMEFRAME_DEFAULT):
     """Create a QtChart embedded in `parent` (a Qt widget).
 
     Returns the QtChart. Data is supplied later via draw_chart() on the

@@ -247,7 +247,7 @@ class MainWindow(QMainWindow):
         self._chart_thread = None
         self._chart_worker = None
         self._chart_busy = False
-        self._timeframe = chart.DEFAULT_TIMEFRAME
+        self._timeframe = chart.TIMEFRAME_DEFAULT
         self._last_close = None
 
         self._news_thread = None
@@ -333,7 +333,7 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.status, stretch=1)
 
         self.tf_box = QComboBox()
-        self.tf_box.addItems(list(chart.TIMEFRAMES.keys()))
+        self.tf_box.addItems(list(chart.TIMEFRAME_ORDER))
         self.tf_box.setCurrentText(self._timeframe)
         self.tf_box.currentTextChanged.connect(self._on_timeframe_changed)
         controls.addWidget(QLabel("TIMEFRAME"))
