@@ -222,3 +222,36 @@ def summarize(lab):
         "max_elapsed_h": (float(np.max(elapsed)) if usable else None),
         "by_reason": by_reason,
     }
+
+
+def forward_returns(closes, horizons=(1, 4, 12, 24)):
+    """Cost-free forward log-returns at each horizon, aligned to the signal bar.
+
+    The triple barrier answers "would this trade have been green after the
+    spread", which is the right label for a signal. It is the wrong label for
+    learning *directional magnitude*, because a binary outcome throws away how
+    far price moved and the class balance is cost-dependent. So the harness
+    gets both: these returns are the regression targets §8's secondary labels.
+
+    `closes` is either the close array or a frame (contract columns). NaN
+    marks a bar whose outcome is not knowable yet, and a bar whose base or
+    target close is not a positive number - corrupt archived rows must read as
+    "no answer", never as a huge loss.
+    """
+    if hasattr(closes, "columns"):
+        c = patterns.as_arrays(closes)[3]
+    else:
+        c = np.asarray(closes, dtype=float)
+    n = len(c)
+    out = {}
+    for step in horizons:
+        arr = np.full(n, np.nan, dtype=float)
+        if step < n:
+            base = c[:n - step]
+            nxt = c[step:]
+            good = (base > 0) & (nxt > 0)
+            vals = np.full(len(base), np.nan, dtype=float)
+            vals[good] = np.log(nxt[good] / base[good])
+            arr[:n - step] = vals
+        out[step] = arr
+    return out

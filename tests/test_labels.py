@@ -318,6 +318,67 @@ def test_summarize_accounts_for_every_bar():
     assert s["ambiguous"] == 0
 
 
+def test_forward_returns_are_exact_log_returns():
+    c = [100.0, 110.0, 121.0, 100.0]
+    out = tb.forward_returns(np.array(c), horizons=(1, 2))
+    assert abs(out[1][0] - math.log(110.0 / 100.0)) < 1e-12
+    assert abs(out[2][0] - math.log(121.0 / 100.0)) < 1e-12
+    assert abs(out[1][2] - math.log(100.0 / 121.0)) < 1e-12
+
+
+def test_forward_returns_align_to_the_signal_bar():
+    """out[h][i] is what happens h bars *after* bar i. The tail has no
+    answer, and it must read NaN rather than a stale or zero value."""
+    out = tb.forward_returns(np.arange(1.0, 11.0), horizons=(3,))
+    assert len(out[3]) == 10
+    assert math.isnan(out[3][7]) and math.isnan(out[3][9])
+    assert not math.isnan(out[3][6])
+    assert abs(out[3][6] - math.log(10.0 / 7.0)) < 1e-12
+
+
+def test_forward_returns_accept_a_frame():
+    out = tb.forward_returns(_frame(_flat_rows(20)), horizons=(1,))
+    assert len(out[1]) == 20
+    assert abs(out[1][5]) < 1e-12          # flat closes -> zero log return
+
+
+def test_forward_returns_tolerate_a_bad_row():
+    """An archived close of 0 or less is corrupt data, not a domain error at
+    2am. NaN propagates so the harness drops the bar instead of crashing or
+    reporting -inf as a colossal loss."""
+    out = tb.forward_returns(np.array([100.0, 0.0, 110.0, 120.0]),
+                             horizons=(1, 2))
+    assert math.isnan(out[1][0])          # the target close is corrupt
+    assert math.isnan(out[1][1])          # the base close is corrupt
+    assert math.isnan(out[2][1])
+    assert abs(out[1][2] - math.log(120.0 / 110.0)) < 1e-12
+
+
+def test_forward_returns_reproduce_the_existing_base_rate():
+    """Guard against the drift ARCHITECTURE.md §3 was written about: two
+    definitions of "did it go up" that quietly disagree. The sign of a log
+    return over the same window backtest.base_rates counts must give that
+    function's p_up exactly, on the same bars."""
+    import backtest
+    rows = []
+    for i in range(120):
+        mid = 4000.0 + 30.0 * math.sin(i / 5.0)
+        rows.append((mid, mid + 2.0, mid - 2.0, mid))
+    frame = _frame(rows)
+    expected = backtest.base_rates(frame, [4])[4]
+    r = tb.forward_returns(frame, horizons=(4,))[4]
+    c = patterns.as_arrays(frame)[3]
+    ups = total = 0
+    for i in range(patterns.WARMUP, len(frame) - 4):
+        total += 1
+        if r[i] > 0:
+            ups += 1
+    assert total == expected["n"], (total, expected["n"])
+    assert abs(ups / total - expected["p_up"]) < 1e-12
+    assert 0.2 < expected["p_up"] < 0.8       # not a degenerate all-ups frame
+    assert abs(math.log(c[13] / c[9]) - r[9]) < 1e-12
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

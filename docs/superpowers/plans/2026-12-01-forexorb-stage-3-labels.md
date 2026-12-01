@@ -851,7 +851,7 @@ def test_forward_returns_reproduce_the_existing_base_rate():
     assert total == expected["n"], (total, expected["n"])
     assert abs(ups / total - expected["p_up"]) < 1e-12
     assert 0.2 < expected["p_up"] < 0.8       # not a degenerate all-ups frame
-    assert abs(math.log(c[10] / c[9]) - r[9]) < 1e-12
+    assert abs(math.log(c[13] / c[9]) - r[9]) < 1e-12
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
