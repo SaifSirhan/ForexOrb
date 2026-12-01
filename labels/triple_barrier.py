@@ -255,3 +255,76 @@ def forward_returns(closes, horizons=(1, 4, 12, 24)):
             arr[:n - step] = vals
         out[step] = arr
     return out
+
+
+def _print_summary(symbol, tf, frame, source, k, horizon):
+    print(f"{symbol} {tf}: {len(frame)} bars from {source}")
+    print(f"  k={k}  horizon={horizon}  "
+          f"cost={ledger.ROUND_TRIP_USD:.2f} USD "
+          f"(cost_version {ledger.cost_model_version()})")
+    for side in SIDES:
+        lab = label_frame(frame, side, k=k, horizon=horizon, symbol=symbol)
+        s = summarize(lab)
+        print(f"\n  {side}: usable {s['n_usable']}/{s['n_bars']} "
+              f"(unusable {s['n_unusable']}: "
+              + ", ".join(f"{r} {n}" for r, n in s["unusable_by"].items())
+              + f")  ambiguous {s['ambiguous']}")
+        for name in REASONS_RESOLVED:
+            cell = s["by_reason"][name]
+            mean = ("  n/a" if cell["mean_net"] is None
+                    else f"{cell['mean_net']:+.2f} USD")
+            print(f"    {name:5s} n={cell['n']:6d}  "
+                  f"+{cell['wins']} / -{cell['losses']} / 0 {cell['zeros']}"
+                  f"   mean net {mean}")
+        if s["n_usable"]:
+            print(f"    hold: median {int(np.median(lab['bars_held'][lab['ok']]))}"
+                  f"  p95 elapsed {s['p95_elapsed_h']:.1f} h"
+                  f"  max elapsed {s['max_elapsed_h']:.1f} h")
+
+
+def main(argv=None):
+    """Summarise the label distribution over stored bars.
+
+    Reads through backtest.load_bars, which prefers SQLite and only reaches
+    the network when the archive is empty; the symbol is resolved through
+    config.yf_symbol because rows are filed under the feed that served them
+    (XAUUSD's history lives under GC=F).
+    """
+    import argparse
+    import json
+
+    import config
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--symbol", default=config.DEFAULT_INSTRUMENT)
+    ap.add_argument("--tf", default="1h")
+    ap.add_argument("--k", type=float, default=K_DEFAULT)
+    ap.add_argument("--horizon", type=int, default=HORIZON_DEFAULT)
+    ap.add_argument("--json", dest="json_path")
+    args = ap.parse_args(argv)
+
+    import backtest
+
+    key = config.yf_symbol(args.symbol)
+    frame, source = backtest.load_bars(key, args.tf)
+    if frame is None or not len(frame):
+        print(f"no bars for {key} {args.tf}; seed the archive first "
+              f"(python -m marketdata.archive --all)")
+        return 1
+
+    _print_summary(key, args.tf, frame, source, args.k, args.horizon)
+
+    if args.json_path:
+        payload = {}
+        for side in SIDES:
+            lab = label_frame(frame, side, k=args.k, horizon=args.horizon,
+                              symbol=key)
+            payload[side] = {"meta": lab["meta"], "summary": summarize(lab)}
+        with open(args.json_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+        print(f"\nwrote {args.json_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

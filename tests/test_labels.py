@@ -379,6 +379,29 @@ def test_forward_returns_reproduce_the_existing_base_rate():
     assert abs(math.log(c[13] / c[9]) - r[9]) < 1e-12
 
 
+def test_cli_reports_the_class_distribution():
+    """Runs the labeler against whatever is in logs/forex.db and checks the
+    shape of the report, not its numbers - the numbers belong in the commit
+    message, where a human can read them."""
+    frame, source = None, None
+    try:
+        import backtest
+        frame, source = backtest.load_bars("GC=F", "1h")
+    except Exception:  # noqa: BLE001 - no feed, no DB, no pandas: not this test's job
+        print("  [skip] cli: no bars reachable")
+        return
+    if frame is None or len(frame) < tb.HORIZON_DEFAULT + ledger.ATR_PERIOD + 5:
+        print("  [skip] cli: archive too short to label")
+        return
+    lab = tb.label_frame(frame, "LONG")
+    s = tb.summarize(lab)
+    assert s["n_usable"] > 0
+    assert s["n_usable"] + s["n_unusable"] == s["n_bars"]
+    assert sum(v["n"] for v in s["by_reason"].values()) == s["n_usable"]
+    assert lab["meta"]["cost_version"] == ledger.cost_model_version()
+    assert source in ("sqlite", "network")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

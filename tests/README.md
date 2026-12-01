@@ -44,6 +44,23 @@ seeding is what moved the fixture, not a change to `rag.py`.
 The fix is to pin the frame — build a synthetic series known to contain a
 pattern with a known sample size, the way `test_archive._frame` builds its
 bars — instead of praying the market cooperates on the day the suite runs.
-That is stage-3 work (the harness needs pinned fixtures anyway); until then,
-compare a red `test_rag` run against the pre-archive DB before reading it as
-a regression.
+That is Stage 4 work — the same task as pinning fixtures for the scoring
+harness — and Stage 5 is expected to retire this suite with the RAG path.
+Until then, compare a red `test_rag` run against the pre-archive DB before
+reading it as a regression.
+
+## `test_labels.py` — the Stage 3 answer key
+
+    python tests/test_labels.py
+
+Pure arithmetic on synthetic frames, except
+`test_cli_reports_the_class_distribution`, which reads whatever `GC=F` 1h
+history `logs/forex.db` holds and prints `[skip]` when the archive is too
+short to label. It checks the *shape* of the summary (counts add up, every
+bar is accounted for, `cost_version` is stamped), never the market's
+numbers, so a fresh seed cannot turn it red.
+
+The suite also holds the causality guards for the `ledger` helpers the labels
+reuse (`ledger.atr`, `ledger.entry_price`, `ledger.exit_price`), because the
+labels are only as honest as that shared fill model.
+
