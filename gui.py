@@ -22,11 +22,16 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+import autotrade
 import chart
 import config
+import events
+import monitor
+import trade_panel
 from chat_panel import ChatPanel
 
 REFRESH_MS = 60_000
+NEWS_REFRESH_MS = 300_000
 
 COLUMNS = config.ALERT_HEADER
 
@@ -91,6 +96,15 @@ QPushButton:disabled {{ color: #a89f8d; border-color: {MARBLE_VEIN}; }}
 #sendButton {{ border-color: {BUY_GREEN}; color: {BUY_GREEN}; }}
 #analyzeButton {{ border-color: {BRASS}; color: {BRASS}; }}
 #analyzeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
+#scanButton {{ border-color: {BRASS}; color: {BRASS}; }}
+#scanButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
+#autoTradeButton {{ border-color: {BRASS}; color: {BRASS}; }}
+#autoTradeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
+#manualTradeButton {{ border-color: {BRASS}; color: {BRASS}; }}
+#manualTradeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
+#stopButton {{ border-color: {SELL_RED}; color: {SELL_RED}; font-weight: bold; }}
+#stopButton:hover {{ border-color: {SELL_RED}; color: #7a1425; }}
+#autoTradeWarning {{ color: {SELL_RED}; font-size: 11px; }}
 QComboBox {{
     background: {MARBLE_PANEL};
     border: 1px solid {MARBLE_DARK};
@@ -113,10 +127,44 @@ QHeaderView::section {{
     padding: 6px;
     letter-spacing: 1px;
 }}
-QTextEdit#historyView {{
+QScrollArea#historyScroll {{
     background: #fbf8f2;
     border: 1px solid {MARBLE_DARK};
-    color: #2a2620;
+}}
+QFrame#userBubble {{
+    background: {MARBLE_BASE};
+    border: 1px solid {BRASS};
+    border-radius: 8px;
+}}
+QFrame#assistantBubble {{
+    background: {MARBLE_BASE};
+    border: 1px solid #d8cfc0;
+    border-radius: 8px;
+}}
+QFrame#errorBubble {{
+    background: {MARBLE_BASE};
+    border: 1px solid {SELL_RED};
+    border-radius: 8px;
+}}
+QFrame#alertBubble {{
+    background: {MARBLE_BASE};
+    border: 2px solid {BRASS};
+    border-radius: 8px;
+}}
+QLabel#biasAnnotation {{
+    color: #8a8177;
+    font-size: 11px;
+    border: none;
+    padding-top: 2px;
+}}
+QLabel#newsStrip {{
+    color: {BRASS};
+    padding: 4px;
+    font-size: 12px;
+}}
+QLabel {{
+    color: #2b2b2b;
+    font-size: 13px;
 }}
 QLineEdit {{
     background: #fbf8f2;
@@ -177,6 +225,19 @@ class _DownloadWorker(QObject):
         self.finished.emit(df)
 
 
+class _NewsWorker(QObject):
+    """Refreshes events.py context off the GUI thread."""
+
+    finished = Signal(str)
+
+    def run(self):
+        try:
+            events.refresh_if_stale()
+            self.finished.emit(events.context_line())
+        except Exception:  # noqa: BLE001 - context is optional, never fatal
+            self.finished.emit("")
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -188,6 +249,25 @@ class MainWindow(QMainWindow):
         self._chart_busy = False
         self._timeframe = chart.DEFAULT_TIMEFRAME
         self._last_close = None
+
+        self._news_thread = None
+        self._news_worker = None
+        self._news_busy = False
+
+        self.monitor = monitor.Monitor(self)
+        self.monitor.scan_complete.connect(self._on_scan_complete)
+        self.monitor.scan_failed.connect(self._on_scan_failed)
+        self.monitor.bias_changed.connect(self._on_bias_changed)
+
+        self.autotrader = autotrade.AutoTrader(self)
+        self.autotrader.traded.connect(self._on_traded)
+        self.autotrader.refused.connect(self._on_trade_refused)
+        self.autotrader.disabled.connect(self._on_auto_disabled)
+        self._last_confidence = None
+
+        # Manual trade panel: modeless, separate from auto-trade. Held so
+        # reopening reuses the same window instead of stacking dialogs.
+        self.trade_panel = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -215,6 +295,11 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self.refresh)
         self._timer.start(REFRESH_MS)
 
+        self._news_timer = QTimer(self)
+        self._news_timer.timeout.connect(self._refresh_news)
+        self._news_timer.start(NEWS_REFRESH_MS)
+        QTimer.singleShot(1000, self._refresh_news)
+
     # -- construction ------------------------------------------------------
 
     def _build_ticker(self):
@@ -231,6 +316,11 @@ class MainWindow(QMainWindow):
         sub.setObjectName("tickerSub")
         lay.addWidget(sub)
         lay.addStretch(1)
+
+        self.manual_btn = QPushButton("MANUAL TRADE")
+        self.manual_btn.setObjectName("manualTradeButton")
+        self.manual_btn.clicked.connect(self._open_trade_panel)
+        lay.addWidget(self.manual_btn)
         return bar
 
     def _build_left(self):
@@ -259,6 +349,57 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(controls)
 
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(QLabel("AUTO-SCAN"))
+        self.scan_box = QComboBox()
+        for minutes in monitor.CADENCES:
+            self.scan_box.addItem(f"{minutes} min", minutes)
+        self.scan_box.setCurrentIndex(
+            list(monitor.CADENCES).index(self.monitor.cadence_min)
+            if self.monitor.cadence_min in monitor.CADENCES else
+            list(monitor.CADENCES).index(monitor.DEFAULT_CADENCE_MIN))
+        self.scan_box.currentIndexChanged.connect(self._on_cadence_changed)
+        scan_row.addWidget(self.scan_box)
+
+        self.scan_btn = QPushButton("PAUSE" if not self.monitor.paused
+                                    else "RESUME")
+        self.scan_btn.setObjectName("scanButton")
+        self.scan_btn.clicked.connect(self._toggle_scan)
+        scan_row.addWidget(self.scan_btn)
+
+        self.scan_status = QLabel("")
+        self.scan_status.setObjectName("statusLabel")
+        scan_row.addWidget(self.scan_status, stretch=1)
+        layout.addLayout(scan_row)
+
+        auto_row = QHBoxLayout()
+        self.auto_btn = QPushButton("AUTO-TRADE: OFF")
+        self.auto_btn.setObjectName("autoTradeButton")
+        if self.autotrader.enabled:
+            self.auto_btn.setText("AUTO-TRADE: ON")
+        self.auto_btn.clicked.connect(self._toggle_autotrade)
+        auto_row.addWidget(self.auto_btn)
+
+        self.stop_btn = QPushButton("STOP")
+        self.stop_btn.setObjectName("stopButton")
+        self.stop_btn.clicked.connect(self._kill_switch)
+        auto_row.addWidget(self.stop_btn)
+
+        self.auto_status = QLabel("")
+        self.auto_status.setObjectName("statusLabel")
+        auto_row.addWidget(self.auto_status, stretch=1)
+        layout.addLayout(auto_row)
+
+        self.pricing_label = QLabel("")
+        self.pricing_label.setObjectName("statusLabel")
+        layout.addWidget(self.pricing_label)
+
+        warning = QLabel("Auto-trade places demo orders only. "
+                         "Live trading is not implemented.")
+        warning.setObjectName("autoTradeWarning")
+        warning.setWordWrap(True)
+        layout.addWidget(warning)
+
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.horizontalHeader().setSectionResizeMode(
@@ -284,14 +425,148 @@ class MainWindow(QMainWindow):
     def _build_right(self):
         self.chat = ChatPanel(self, context_provider=self._chat_context)
         self.chat.set_chart_view(self.chart_view)
+        self.monitor.set_chart_view(self.chart_view)
+        self.monitor.set_bias_handler(self._on_bias_change_alert)
         return self.chat
 
     def _chat_context(self):
         return self._timeframe, self._last_close
 
+    # -- manual trade panel ------------------------------------------------
+
+    def _open_trade_panel(self):
+        """Open (or re-raise) the modeless manual trade panel.
+
+        The panel opens its own MT5 connection via broker/bars; it does not
+        reuse the auto-trader's and does not route through engine or the
+        ledger. Manual is manual.
+        """
+        if self.trade_panel is None:
+            self.trade_panel = trade_panel.TradePanel(self)
+        self.trade_panel.show()
+        self.trade_panel.raise_()
+        self.trade_panel.activateWindow()
+
+    # -- news strip --------------------------------------------------------
+
+    def _refresh_news(self):
+        if self._news_busy:
+            return
+        self._news_busy = True
+        self._news_thread = QThread(self)
+        self._news_worker = _NewsWorker()
+        self._news_worker.moveToThread(self._news_thread)
+        self._news_thread.started.connect(self._news_worker.run)
+        self._news_worker.finished.connect(self._on_news)
+        self._news_thread.start()
+
+    def _on_news(self, text):
+        self.chat.set_news_text(text)
+        if self._news_thread is not None:
+            self._news_thread.quit()
+            self._news_thread.wait(2000)
+        self._news_thread = None
+        self._news_worker = None
+        self._news_busy = False
+
+    # -- auto-scan ---------------------------------------------------------
+
+    def _on_cadence_changed(self, index):
+        minutes = self.scan_box.itemData(index)
+        if minutes is None:
+            return
+        self.monitor.set_cadence(minutes)
+
+    def _toggle_scan(self):
+        if self.monitor.paused:
+            self.monitor.start()
+            self.scan_btn.setText("PAUSE")
+            self.scan_status.setText("scanning")
+        else:
+            self.monitor.pause()
+            self.scan_btn.setText("RESUME")
+            self.scan_status.setText("paused")
+
+    def _on_scan_complete(self, row):
+        bias = row.get("bias") or "no bias"
+        conf = row.get("confidence")
+        self._last_confidence = conf
+        suffix = f" (conf {conf})" if conf else ""
+        self.scan_status.setText(f"last scan: {bias}{suffix}")
+
+    def _on_scan_failed(self, message):
+        self.scan_status.setText(f"scan failed \u2014 {message}")
+
+    def _on_bias_changed(self, old_bias, new_bias, tf):
+        self.scan_status.setText(f"bias {old_bias} \u2192 {new_bias}")
+        # A new actionable bias is the only trigger for an auto-trade. The
+        # guard chain inside maybe_trade decides whether it actually fires.
+        # Guard #3 is scoped to this exact symbol/timeframe pairing.
+        if new_bias in ("LONG", "SHORT"):
+            self.autotrader.maybe_trade(new_bias, self._last_confidence,
+                                        new_bias, symbol=monitor.SCAN_SYMBOL,
+                                        tf=tf)
+
+    def _on_bias_change_alert(self, old_bias, new_bias, tf):
+        """Post a distinct alert bubble when the monitor's bias flips."""
+        previous = old_bias if old_bias else "\u2014"
+        text = (f"AUTO-SCAN BIAS CHANGE \u2014 {tf}\n"
+                f"{previous} \u2192 {new_bias}")
+        self.chat.add_alert(text)
+
+    # -- auto-trade --------------------------------------------------------
+
+    def _toggle_autotrade(self):
+        if self.autotrader.enabled:
+            self.autotrader.disable()
+            self.auto_btn.setText("AUTO-TRADE: OFF")
+            self.auto_status.setText("off")
+            return
+        # Fail-closed gate: a guard that cannot be evaluated must not be
+        # armed. Guard #4 needs a live calendar; without one, refuse to
+        # enable and say why. All other guards are still checked per order.
+        if not events.calendar_available():
+            self.auto_btn.setText("AUTO-TRADE: OFF")
+            self.auto_status.setText(
+                "refused \u2014 calendar unavailable, guard 4 cannot evaluate")
+            self.chat.add_alert(
+                "AUTO-TRADE REFUSED \u2014 calendar unavailable, "
+                "guard 4 cannot evaluate")
+            return
+        self.autotrader.enable()
+        self.auto_btn.setText("AUTO-TRADE: ON")
+        self.auto_status.setText("on \u2014 guards checked per order")
+
+    def _kill_switch(self):
+        self.autotrader.stop()
+        self.auto_btn.setText("AUTO-TRADE: OFF")
+        self.auto_status.setText("STOP \u2014 auto-trade off, broker closed")
+        self.chat.add_alert("STOP \u2014 auto-trade disabled, broker closed.")
+
+    def _on_traded(self, result):
+        self.auto_status.setText(
+            f"order sent: {result.get('direction')} "
+            f"{result.get('volume')} @ {result.get('price')}")
+        self.chat.add_alert(
+            f"DEMO ORDER SENT \u2014 {result.get('direction')} "
+            f"{result.get('volume')} @ {result.get('price')}")
+
+    def _on_trade_refused(self, reason, table):
+        failed = [g for g, ok, _d in table if not ok]
+        self.auto_status.setText(f"refused \u2014 {', '.join(failed)}")
+        self.chat.add_alert(f"AUTO-TRADE REFUSED \u2014 {reason}")
+
+    def _on_auto_disabled(self, reason):
+        self.auto_btn.setText("AUTO-TRADE: OFF")
+        self.auto_status.setText(f"disabled \u2014 {reason}")
+        self.chat.add_alert(f"AUTO-TRADE DISABLED \u2014 {reason}")
+
     # -- alerts table ------------------------------------------------------
 
     def refresh(self):
+        _, pricing_text = monitor.pricing_window()
+        self.pricing_label.setText(pricing_text)
+
         index_col = (COLUMNS.index("direction")
                      if "direction" in COLUMNS else -1)
         rows, error = read_alerts(config.ALERT_CSV)
@@ -318,6 +593,7 @@ class MainWindow(QMainWindow):
 
     def _on_timeframe_changed(self, value):
         self._timeframe = value
+        self.monitor.set_timeframe(value)
         self.refresh_chart()
 
     def refresh_chart(self):
@@ -363,9 +639,18 @@ class MainWindow(QMainWindow):
     # -- lifecycle ---------------------------------------------------------
 
     def closeEvent(self, event):
+        if self.trade_panel is not None:
+            self.trade_panel.close()
         if self._chart_thread is not None:
             self._chart_thread.quit()
             self._chart_thread.wait(2000)
+        self.monitor.stop()
+        self.autotrader.disable()
+        autotrade.broker.shutdown()
+        self._news_timer.stop()
+        if self._news_thread is not None:
+            self._news_thread.quit()
+            self._news_thread.wait(2000)
         super().closeEvent(event)
 
 
