@@ -490,6 +490,134 @@ def test_the_always_long_answer_is_reconciled_on_the_pinned_slice():
     assert abs(row["profit_factor"] - 0.826) < 0.0005, row["profit_factor"]
 
 
+# --- judge: corrected significance and the placebo (ARCHITECTURE.md §7) ---
+
+import math  # noqa: E402
+
+from harness import report  # noqa: E402
+
+
+def _grid_rows(n_pops=40, *, planted=(0, 1, 2), planted_n=5000,
+               planted_p=0.0005, seed=3):
+    """One synthetic (side, horizon) family of primary rows.
+
+    `planted` names the populations that carry a real effect: a strong t_nw at
+    a healthy n. The rest are pure noise with healthy n. Returns (rows,
+    rescore) where rescore(seed) reproduces the same family with the effect
+    destroyed - the stand-in for re-scoring every population on a
+    cycle-spinned label array.
+    """
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n_pops):
+        if i in planted:
+            n, t_nw = planted_n, 5.0
+        else:
+            n = int(rng.integers(300, 3000))
+            t_nw = float(rng.normal(0.0, 1.0))
+        rows.append({
+            "key": f"pop {i}", "side": "LONG", "horizon": 12,
+            "family": "state", "feature": "f", "level": "x",
+            "primary": True, "causal": True,
+            "n": n,
+            "t_nw": t_nw,
+            "p_nw": 0.0005 if i in planted else float(min(1.0, 2 * (1.0 - min(
+                0.9999, abs(t_nw) / 6.0)))),
+            "t_naive": t_nw * 1.4,
+            "p_naive": 0.0001 if i in planted else 0.3,
+            "mean_net_usd": 0.5 if i in planted else -0.2,
+            "hit_rate": 0.55 if i in planted else 0.47,
+        })
+
+    def rescore(perm_seed):
+        rr = np.random.default_rng(int(perm_seed))
+        out = []
+        for r in rows:
+            q = dict(r)
+            if q["primary"]:
+                q["t_nw"] = float(rr.normal(0.0, 1.0))
+                q["p_nw"] = float(min(1.0, 2 * (1.0 - min(0.9999,
+                                               abs(q["t_nw"]) / 6.0))))
+            out.append(q)
+        return out
+
+    return rows, rescore
+
+
+def test_judge_ranks_a_planted_effect_first_and_marks_it():
+    rows, rescore = _grid_rows()
+    summary = report.judge(rows, rescore=rescore, n_perm=40, seed=0)
+    assert summary["m_primary"] == 40, summary["m_primary"]
+    assert summary["bh_clear"] >= 1
+    best = min((r for r in rows if r.get("judged")), key=lambda r: r["qvalue"])
+    assert best["key"] == "pop 0", best["key"]
+    assert best["clears_bh"] and best["clears_floor"]
+    assert best["t_floor"] > 2.0, "a 40-test family needs more than 2 sigma"
+
+
+def test_on_pure_noise_nothing_clears_and_the_verdict_is_noise():
+    rows, rescore = _grid_rows(planted=())
+    summary = report.judge(rows, rescore=rescore, n_perm=40, seed=0)
+    assert summary["bh_clear"] == 0
+    assert summary["placebo"]["verdict"] == "noise"
+    assert summary["thin_survivors"] == []
+
+
+def test_the_placebo_must_not_reproduce_the_real_survivor_count():
+    rows, rescore = _grid_rows(planted=(0, 1, 2, 3))
+    summary = report.judge(rows, rescore=rescore, n_perm=60, seed=0)
+    assert summary["bh_clear"] == 4
+    assert summary["placebo"]["survivor_max"] < summary["bh_clear"], summary["placebo"]
+    assert summary["placebo"]["verdict"] == "clean"
+    assert summary["placebo"]["max_t_p"] is not None
+
+
+def test_exploratory_rows_never_change_the_family():
+    rows, rescore = _grid_rows()
+    before = report.judge(list(rows), rescore=rescore, n_perm=20, seed=0)
+    qv = {r["key"]: r.get("qvalue") for r in rows if r.get("judged")}
+    extra = [dict(r, key=f"peer extra {i}", family="cross_asset",
+                  primary=False) for i, r in enumerate(rows[:5])]
+    bigger = report.judge(rows + extra, rescore=rescore, n_perm=20, seed=0)
+    assert bigger["m_primary"] == before["m_primary"]
+    assert bigger["m_exploratory"] == before["m_exploratory"] + 5
+    for r in rows:
+        if r.get("judged"):
+            assert r["qvalue"] == qv[r["key"]], r["key"]
+
+
+def test_a_thin_survivor_is_named_not_dropped():
+    rows, rescore = _grid_rows(planted=(7,), planted_n=150)
+    summary = report.judge(rows, rescore=rescore, n_perm=20, seed=0)
+    assert "pop 7" in summary["thin_survivors"], summary["thin_survivors"]
+    judged = {r["key"]: r for r in rows if r.get("judged")}
+    assert judged["pop 7"]["clears_bh"]
+
+
+def test_a_row_without_a_p_value_never_dilutes_the_family():
+    rows, rescore = _grid_rows()
+    dead = dict(rows[10], key="pop dead", n=1, p_nw=float("nan"),
+                t_nw=float("nan"), p_naive=float("nan"),
+                t_naive=float("nan"))
+    family = rows[:10] + [dead] + rows[11:]
+    summary = report.judge(family, rescore=rescore, n_perm=20, seed=0)
+    # The dead row is excluded from the family, not folded in as a test.
+    assert summary["m_primary"] == 39, summary["m_primary"]
+    dead_row = next(r for r in family if r["key"] == "pop dead")
+    assert dead_row.get("judged") is False
+    assert not math.isnan(summary["expected_false_positives"])
+
+
+def test_judge_is_deterministic_for_a_fixed_seed():
+    rows, rescore = _grid_rows()
+    a = report.judge([dict(r) for r in rows], rescore=rescore, n_perm=25,
+                     seed=7)
+    b = report.judge([dict(r) for r in rows], rescore=rescore, n_perm=25,
+                     seed=7)
+    assert a["placebo"]["survivor_max"] == b["placebo"]["survivor_max"]
+    assert a["placebo"]["survivor_mean"] == b["placebo"]["survivor_mean"]
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
