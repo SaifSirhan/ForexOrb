@@ -155,16 +155,20 @@ def test_embargo_buys_its_gap_from_the_holdout_not_from_train():
 
 
 def test_impossible_geometry_raises_naming_the_numbers():
-    for kwargs in ({"n": 50, "folds": 5, "min_train": 200},
-                   {"n": 293, "folds": 5, "min_train": 290},
-                   {"n": 0, "folds": 2, "min_train": 1},
-                   {"n": 500, "folds": 0, "min_train": 10},
-                   {"n": 500, "folds": 2, "min_train": 0},
-                   {"n": 500, "folds": 2, "min_train": 10, "purge": -1}):
+    # Each case names the phrase that tells a caller which knob is wrong, so a
+    # passing assert cannot be an accident of the number appearing elsewhere.
+    for kwargs, want in (
+        ({"n": 50, "folds": 5, "min_train": 200}, "n=50 leaves no test block"),
+        ({"n": 293, "folds": 5, "min_train": 290}, "cannot split into 5 test blocks"),
+        ({"n": 0, "folds": 2, "min_train": 1}, "n=0 leaves no test block"),
+        ({"n": 500, "folds": 0, "min_train": 10}, "folds must be >= 1"),
+        ({"n": 500, "folds": 2, "min_train": 0}, "min_train >= 1"),
+        ({"n": 500, "folds": 2, "min_train": 10, "purge": -1}, "non-negative"),
+    ):
         try:
             splits.walk_forward(**kwargs)
         except ValueError as exc:
-            assert str(kwargs["n"]) in str(exc) or "folds" in str(exc), exc
+            assert want in str(exc), (kwargs, str(exc))
         else:
             raise AssertionError(f"expected ValueError for {kwargs}")
 
@@ -359,6 +363,177 @@ def test_summary_adds_the_intervals_without_changing_fast_stats():
     ratio = (hi_b - lo_b) / (hi_i - lo_i)
     assert 0.5 < ratio < 2.0, (s["ci_iid"], s["ci_block"], ratio)
     assert s["n_boot"] == 400 and s["seed"] == 0
+
+
+from harness import correction  # noqa: E402
+
+
+def test_bh_worked_example():
+    # m=6, alpha=0.05: step-up thresholds are i/6*0.05 = 0.0083, 0.0167,
+    # 0.025, 0.033, 0.042, 0.05 -> ranks 1 and 2 pass, rank 3 (p=0.039) does
+    # not, and nothing above it is rescued.
+    p = [0.001, 0.008, 0.039, 0.041, 0.42, 0.60]
+    out = correction.benjamini_hochberg(p)
+    assert out["n_rejected"] == 2 and out["max_rank"] == 2
+    assert out["rejected"][:2] == [True, True]
+    assert out["rejected"][2:] == [False] * 4
+    assert math.isclose(out["qvalues"][0], 0.006, rel_tol=1e-9)
+    assert math.isclose(out["qvalues"][1], 0.024, rel_tol=1e-9)
+
+
+def test_bh_qvalues_are_monotone_in_p():
+    p = [0.5, 0.01, 0.2, 0.04, 0.041]
+    out = correction.benjamini_hochberg(p)
+    pairs = sorted(zip(p, out["qvalues"]))
+    assert [q for _, q in pairs] == sorted(q for _, q in pairs), pairs
+
+
+def test_single_pvalue_and_extremes():
+    assert correction.benjamini_hochberg([0.04])["rejected"] == [True]
+    assert correction.benjamini_hochberg([0.06])["rejected"] == [False]
+    assert correction.benjamini_hochberg([])["n_rejected"] == 0
+    for bad in (-0.1, 1.5):
+        try:
+            correction.benjamini_hochberg([0.5, bad])
+        except ValueError as exc:
+            assert "0..1" in str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
+
+
+def test_bh_step_up_rescues_every_smaller_rank():
+    # m=4, alpha=0.05: step-up thresholds are 0.0125/0.025/0.0375/0.05, so
+    # ranks 1-3 fail their own threshold and rank 4 (p=0.05) passes. BH is
+    # step-up, not per-row: rejecting rank 4 rejects all four.
+    out = correction.benjamini_hochberg([0.02, 0.03, 0.04, 0.05])
+    assert out["max_rank"] == 4
+    assert out["rejected"] == [True] * 4, out
+    assert all(math.isclose(q, 0.05, rel_tol=1e-9) for q in out["qvalues"])
+
+
+def test_bh_isolates_a_single_genuine_rank():
+    # p=0.001 is the only row under 0.0125, and no larger rank passes, so
+    # exactly one rejection survives.
+    out = correction.benjamini_hochberg([0.001, 0.5, 0.9, 0.95])
+    assert out["max_rank"] == 1
+    assert out["rejected"] == [True, False, False, False], out
+    assert math.isclose(out["qvalues"][0], 0.004, rel_tol=1e-9)
+
+
+def test_bh_input_order_is_preserved_and_ties_are_stable():
+    out = correction.benjamini_hochberg([0.4, 0.001, 0.001, 0.9])
+    assert out["rejected"] == [False, True, True, False], out
+    # The two tied rows get the same q, and it is the conservative one:
+    # 0.001 * 4 / 2, not / 1.
+    assert math.isclose(out["qvalues"][1], 0.002, rel_tol=1e-9)
+    assert out["qvalues"][1] == out["qvalues"][2]
+
+
+def test_bonferroni_floor_rises_with_the_number_of_trials():
+    t29 = correction.bonferroni_t_floor(29, 2800)
+    t1 = correction.bonferroni_t_floor(1, 2800)
+    assert t29 > t1 > 1.95
+    # z at 1 - 0.05/58 = 0.999138 is 3.134, so the t answer sits just above it.
+    assert abs(t29 - 3.137) < 0.01, t29
+    # A thin bucket needs more than the big one for the same claim.
+    assert correction.bonferroni_t_floor(29, 170) > t29
+    for kwargs, wants in (({"m": 0, "df": 100}, "m"), ({"m": 5, "df": 0}, "df")):
+        try:
+            correction.bonferroni_t_floor(**kwargs)
+        except ValueError as exc:
+            assert wants in str(exc), (kwargs, exc)
+        else:
+            raise AssertionError(f"expected ValueError for {kwargs}")
+    # §3's Tuesday: naive t=7.70 clears the floor, the corrected t does not.
+    rec = fixtures.record()["tuesday"]
+    frame = fixtures.recorded_window()
+    row = {r["key"]: r for r in grid.grid_stats(
+        frame["Close"].to_numpy(), frame.index, rec["horizon"])}["weekday 1"]
+    assert row["t_naive"] > t29
+    assert row["t_nw"] < t29
+
+
+def test_expected_false_positives_is_the_recorded_floor():
+    rec = fixtures.record()["buckets"]
+    assert math.isclose(
+        correction.expected_false_positives(rec["m"]),
+        rec["expected_false_positives"], abs_tol=0.01)
+    assert correction.expected_false_positives(0) == 0.0
+    try:
+        correction.expected_false_positives(-1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for m=-1")
+
+
+def test_correct_grid_on_the_recorded_h12_population():
+    rec = fixtures.record()["buckets"]
+    frame = fixtures.recorded_window()
+    rows = grid.grid_stats(frame["Close"].to_numpy(), frame.index, 12)
+    out = correction.correct_grid(rows)
+    assert out["m"] == rec["m"]
+    assert out["naive_clear"] == rec["naive_clear"]["12"]
+    # Measured, not guessed: of §3's six naive survivors, exactly one drops.
+    # hour 18 sits at rank 6 with p=0.0129, so its q is 0.0129*29/6 = 0.0625 >
+    # 0.05, while the five stronger rows keep q-values at or under 0.03.
+    assert out["bh_clear"] == 5, out["bh_clear"]
+    assert out["bh_clear"] < out["naive_clear"]
+    keys = [r["key"] for r in out["survivors"]]
+    assert "weekday 1" in keys and "hour 21" in keys, keys
+    assert "hour 18" not in keys, keys
+    # §3 trap 2, stated in code: the thin bucket is named, not averaged away.
+    assert out["thin_survivors"] == ["hour 21"], out["thin_survivors"]
+    assert math.isclose(out["expected_false_positives"], 1.45, abs_tol=1e-9)
+    # The family-wise floor is harsher still, and it is the honest headline:
+    # of 29 buckets, only Tuesday's +12h clears |t| > 3.14 uncorrected.
+    assert out["floor_clear"] == 1, out["floor_clear"]
+    assert [r["key"] for r in out["rows"] if r["clears_floor"]] == ["weekday 1"]
+    for r in out["rows"]:
+        assert set(("qvalue", "t_floor", "clears_bh", "clears_floor")) <= set(r)
+    # On the overlap-corrected column the family answers differently: six
+    # buckets still clear p_nw < 0.05, but BH keeps only the 171-row rollover
+    # (p_nw 0.0012 -> q 0.035) and drops Tuesday (p_nw 0.0043 -> q 0.063).
+    # That is the correction working as designed, and it is why min_n exists:
+    # 171 overlapping rows are ~14 independent 12-bar windows.
+    outn = correction.correct_grid(rows, p_key="p_nw")
+    assert outn["naive_clear"] == 6 and outn["bh_clear"] == 1, outn
+    assert [r["key"] for r in outn["survivors"]] == ["hour 21"]
+    assert outn["thin_survivors"] == ["hour 21"]
+
+
+def test_correct_grid_survives_the_unmeasurable_buckets():
+    # Four scored rows plus one bucket too short to produce a p-value. BH on a
+    # two-test family can never drop a member (q at the top rank equals its own
+    # p), so the demonstration needs the real grid size behaviour: p=0.04 is
+    # nominally significant and q = 0.04*4/2 = 0.08 is not.
+    rows = [
+        {"key": "a", "n": 500, "p_naive": 0.001, "t_naive": 3.4,
+         "p_nw": 0.03, "t_nw": 1.8},
+        {"key": "b", "n": 400, "p_naive": 0.04, "t_naive": 2.1,
+         "p_nw": 0.20, "t_nw": 1.1},
+        {"key": "c", "n": 300, "p_naive": 0.20, "t_naive": 1.3,
+         "p_nw": 0.55, "t_nw": 0.9},
+        {"key": "d", "n": 300, "p_naive": 0.50, "t_naive": 0.7,
+         "p_nw": 0.86, "t_nw": 0.2},
+        {"key": "thin", "n": 1, "p_naive": float("nan"),
+         "t_naive": float("nan"), "p_nw": float("nan"), "t_nw": float("nan")},
+    ]
+    out = correction.correct_grid(rows, min_n=100)
+    assert out["m"] == 4, out["m"]                       # "thin" is not a test
+    assert out["naive_clear"] == 2 and out["bh_clear"] == 1, out
+    assert [r["key"] for r in out["survivors"]] == ["a"]
+    assert out["thin_survivors"] == []
+    assert out["floor_clear"] == 1
+    assert math.isclose(out["expected_false_positives"], 0.2, abs_tol=1e-9)
+    # A bucket with no p-value is excluded from the family count entirely: it
+    # must not dilute m and make every real row look less searched.
+    assert all(not math.isnan(r["p_naive"]) for r in out["rows"])
+    # Correcting the same family on the overlap-aware p-values is a different
+    # answer, and the module must say so rather than mix the two columns.
+    outn = correction.correct_grid(rows, p_key="p_nw")
+    assert outn["t_key"] == "t_nw" and outn["bh_clear"] == 0, outn
+    assert outn["floor_clear"] == 0
 
 
 def main():
