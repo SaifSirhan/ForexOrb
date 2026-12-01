@@ -267,4 +267,18 @@ horizon) plus Newey-West; `test_iid_interval_defers_to_the_ledger` still
 holds — any single candidate that deserves the full-precision interval calls
 `metrics.summary` with `iid=True` and gets the ledger's exact implementation.
 
+## `test_desk_evidence.py` — the GUI evidence panel's content
+
+    python tests/test_desk_evidence.py     # 7 checks
+
+The desk ([gui.py](../gui.py)) is viewer-only now, and its evidence panel
+renders lines built by [desk_evidence.py](../desk_evidence.py). This suite
+covers that pure layer: the not-built pointer naming the one report command,
+the grid/placebo/per-side verdict lines on a JSON-shaped report (nulls, not
+NaN — the round trip a real `report.json` took), `load_report`'s tolerance
+of missing/broken files, the cost line, the staleness lines, and the
+alert-only mode line. No QApplication is constructed — the Qt wiring is
+checked by hand.
+
+
 

@@ -276,6 +276,16 @@ archive.append → staleness gate → features.build → labels.refresh
   channel worth parsing.
 - The GUI keeps its chart and history views; it stops being the thing that makes the
   system run at all.
+  **Status (2026-12-01): GUI is viewer-only.** The AUTO-TRADE ON/OFF + STOP controls
+  are gone from [gui.py](gui.py) — §11 retired the guard chain and the accepted
+  §12 item 6 verdict is alert-only, so there is no execution path to arm
+  ([autotrade.py](autotrade.py) stays on disk, unreferenced by the desk). The DeepSeek
+  watch is relabelled BIAS WATCH and wires into nothing — bias flips post a chat
+  bubble, commentary only. A new evidence panel ([desk_evidence.py](desk_evidence.py))
+  sits under the controls: the report verdict from `logs/report.json` (one click
+  builds it via `python -m harness.report`), archive staleness, the per-round-trip
+  cost, and the alert-only mode line. Chart, alert table, chat, and the manual trade
+  panel are unchanged.
 
 ---
 

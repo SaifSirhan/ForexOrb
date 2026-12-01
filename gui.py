@@ -1,17 +1,26 @@
-"""Read-only log + chart viewer with a trading AI panel for ForexOrb.
+"""Read-only desk: alert log, chart, evidence panel, prose-explainer chat.
 
-Left column: alert log table on top, candlestick chart below.
-Right column: trading-only DeepSeek chat panel.
+Left column: alert log table on top, candlestick chart below. Under the
+controls sits the evidence panel — the Stage 6 report verdict, archive
+staleness, and the per-round-trip cost — so what the measured record says
+is on screen next to what the alerts claim. Right column: DeepSeek chat
+(ARCHITECTURE.md demotes it to an optional prose-explainer; its bias watch
+posts commentary only and wires into nothing).
+
+Viewer only, per §10: nothing here runs the system. Auto-trade controls
+are gone — §11 retired the guard chain, and the accepted 2026-12-01
+verdict is alert-only.
 
 Runs on PySide6; the chart is a lightweight-charts QtChart embedded via
-QtWebEngine. yfinance downloads and DeepSeek calls both run off the GUI
-thread, so the window never freezes.
+QtWebEngine. yfinance downloads, the report build, and DeepSeek calls all
+run off the GUI thread, so the window never freezes.
 
   python gui.py
 """
 
 import csv
 import os
+import subprocess
 import sys
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
@@ -22,13 +31,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-import autotrade
 import chart
 import config
+import desk_evidence
 import events
 import monitor
 import trade_panel
 from chat_panel import ChatPanel
+from marketdata import archive
 
 REFRESH_MS = 60_000
 NEWS_REFRESH_MS = 300_000
@@ -98,13 +108,17 @@ QPushButton:disabled {{ color: #a89f8d; border-color: {MARBLE_VEIN}; }}
 #analyzeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
 #scanButton {{ border-color: {BRASS}; color: {BRASS}; }}
 #scanButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
-#autoTradeButton {{ border-color: {BRASS}; color: {BRASS}; }}
-#autoTradeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
 #manualTradeButton {{ border-color: {BRASS}; color: {BRASS}; }}
 #manualTradeButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
-#stopButton {{ border-color: {SELL_RED}; color: {SELL_RED}; font-weight: bold; }}
-#stopButton:hover {{ border-color: {SELL_RED}; color: #7a1425; }}
-#autoTradeWarning {{ color: {SELL_RED}; font-size: 11px; }}
+#buildReportButton {{ border-color: {BRASS}; color: {BRASS}; }}
+#buildReportButton:hover {{ border-color: {BRASS_LIGHT}; color: {BRASS_LIGHT}; }}
+#buildReportButton:disabled {{ color: #a89f8d; border-color: {MARBLE_VEIN}; }}
+#evidencePanel {{
+    background: {MARBLE_PANEL};
+    border: 1px solid {MARBLE_DARK};
+    border-left: 3px solid {BRASS};
+}}
+#evidenceText {{ color: #3a342a; font-size: 12px; }}
 QComboBox {{
     background: {MARBLE_PANEL};
     border: 1px solid {MARBLE_DARK};
@@ -238,6 +252,34 @@ class _NewsWorker(QObject):
             self.finished.emit("")
 
 
+class _ReportWorker(QObject):
+    """Runs the Stage 6 report CLI off the GUI thread, writing report.json.
+
+    Subprocess, not in-process: `python -m harness.report` is the one
+    entry point (§10) and the build takes about a minute, so the GUI
+    thread stays free either way.
+    """
+
+    finished = Signal(bool, str)  # ok, detail
+
+    def run(self):
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "harness.report",
+                 "--json", desk_evidence.REPORT_JSON],
+                capture_output=True, text=True, timeout=1800)
+        except Exception as exc:  # noqa: BLE001 - report, never crash
+            self.finished.emit(False, f"{type(exc).__name__}: {exc}")
+            return
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = tail[-1] if tail else f"exit {proc.returncode}"
+            self.finished.emit(False, detail)
+            return
+        self.finished.emit(True, proc.stdout.strip().splitlines()[-1]
+                           if proc.stdout.strip() else "built")
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -254,18 +296,16 @@ class MainWindow(QMainWindow):
         self._news_worker = None
         self._news_busy = False
 
+        self._report_thread = None
+        self._report_worker = None
+        self._report_busy = False
+
         self.monitor = monitor.Monitor(self)
         self.monitor.scan_complete.connect(self._on_scan_complete)
         self.monitor.scan_failed.connect(self._on_scan_failed)
         self.monitor.bias_changed.connect(self._on_bias_changed)
 
-        self.autotrader = autotrade.AutoTrader(self)
-        self.autotrader.traded.connect(self._on_traded)
-        self.autotrader.refused.connect(self._on_trade_refused)
-        self.autotrader.disabled.connect(self._on_auto_disabled)
-        self._last_confidence = None
-
-        # Manual trade panel: modeless, separate from auto-trade. Held so
+        # Manual trade panel: modeless, separate from the pipeline. Held so
         # reopening reuses the same window instead of stacking dialogs.
         self.trade_panel = None
 
@@ -308,7 +348,7 @@ class MainWindow(QMainWindow):
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(14, 8, 14, 8)
 
-        symbol = QLabel(chart.PAIR)
+        symbol = QLabel(config.DEFAULT_INSTRUMENT)
         symbol.setObjectName("tickerSymbol")
         lay.addWidget(symbol)
 
@@ -350,7 +390,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(controls)
 
         scan_row = QHBoxLayout()
-        scan_row.addWidget(QLabel("AUTO-SCAN"))
+        scan_row.addWidget(QLabel("BIAS WATCH"))
         self.scan_box = QComboBox()
         for minutes in monitor.CADENCES:
             self.scan_box.addItem(f"{minutes} min", minutes)
@@ -372,33 +412,34 @@ class MainWindow(QMainWindow):
         scan_row.addWidget(self.scan_status, stretch=1)
         layout.addLayout(scan_row)
 
-        auto_row = QHBoxLayout()
-        self.auto_btn = QPushButton("AUTO-TRADE: OFF")
-        self.auto_btn.setObjectName("autoTradeButton")
-        if self.autotrader.enabled:
-            self.auto_btn.setText("AUTO-TRADE: ON")
-        self.auto_btn.clicked.connect(self._toggle_autotrade)
-        auto_row.addWidget(self.auto_btn)
+        # Evidence panel: the measured record next to the alerts. §12 item 6
+        # handed the alerts-vs-execution call to the user; this is where the
+        # numbers that call rests on stay visible.
+        panel = QFrame()
+        panel.setObjectName("evidencePanel")
+        panel_lay = QVBoxLayout(panel)
+        panel_lay.setContentsMargins(10, 6, 10, 6)
 
-        self.stop_btn = QPushButton("STOP")
-        self.stop_btn.setObjectName("stopButton")
-        self.stop_btn.clicked.connect(self._kill_switch)
-        auto_row.addWidget(self.stop_btn)
+        title_row = QHBoxLayout()
+        title = QLabel("EVIDENCE")
+        title.setObjectName("panelTitle")
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        self.build_report_btn = QPushButton("BUILD REPORT")
+        self.build_report_btn.setObjectName("buildReportButton")
+        self.build_report_btn.clicked.connect(self.build_report)
+        title_row.addWidget(self.build_report_btn)
+        panel_lay.addLayout(title_row)
 
-        self.auto_status = QLabel("")
-        self.auto_status.setObjectName("statusLabel")
-        auto_row.addWidget(self.auto_status, stretch=1)
-        layout.addLayout(auto_row)
+        self.evidence = QLabel("")
+        self.evidence.setObjectName("evidenceText")
+        self.evidence.setWordWrap(True)
+        panel_lay.addWidget(self.evidence)
+        layout.addWidget(panel)
 
         self.pricing_label = QLabel("")
         self.pricing_label.setObjectName("statusLabel")
         layout.addWidget(self.pricing_label)
-
-        warning = QLabel("Auto-trade places demo orders only. "
-                         "Live trading is not implemented.")
-        warning.setObjectName("autoTradeWarning")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
 
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -489,83 +530,78 @@ class MainWindow(QMainWindow):
 
     def _on_scan_complete(self, row):
         bias = row.get("bias") or "no bias"
-        conf = row.get("confidence")
-        self._last_confidence = conf
-        suffix = f" (conf {conf})" if conf else ""
+        suffix = f" (conf {row.get('confidence')})" if row.get("confidence") \
+            else ""
         self.scan_status.setText(f"last scan: {bias}{suffix}")
 
     def _on_scan_failed(self, message):
         self.scan_status.setText(f"scan failed \u2014 {message}")
 
     def _on_bias_changed(self, old_bias, new_bias, tf):
+        # Commentary only. The DeepSeek watch wires into nothing — §11
+        # retired the guard chain and there is no execution path to feed.
         self.scan_status.setText(f"bias {old_bias} \u2192 {new_bias}")
-        # A new actionable bias is the only trigger for an auto-trade. The
-        # guard chain inside maybe_trade decides whether it actually fires.
-        # Guard #3 is scoped to this exact symbol/timeframe pairing.
-        if new_bias in ("LONG", "SHORT"):
-            self.autotrader.maybe_trade(new_bias, self._last_confidence,
-                                        new_bias, symbol=monitor.SCAN_SYMBOL,
-                                        tf=tf)
 
     def _on_bias_change_alert(self, old_bias, new_bias, tf):
-        """Post a distinct alert bubble when the monitor's bias flips."""
+        """Post a distinct chat bubble when the bias watcher flips."""
         previous = old_bias if old_bias else "\u2014"
-        text = (f"AUTO-SCAN BIAS CHANGE \u2014 {tf}\n"
+        text = (f"BIAS WATCH \u2014 {tf}\n"
                 f"{previous} \u2192 {new_bias}")
         self.chat.add_alert(text)
 
-    # -- auto-trade --------------------------------------------------------
+    # -- evidence panel ----------------------------------------------------
 
-    def _toggle_autotrade(self):
-        if self.autotrader.enabled:
-            self.autotrader.disable()
-            self.auto_btn.setText("AUTO-TRADE: OFF")
-            self.auto_status.setText("off")
+    def _update_evidence(self):
+        try:
+            stale = archive.staleness()
+        except Exception as exc:  # noqa: BLE001 - staleness is informational
+            stale = None
+            stale_err = f"{type(exc).__name__}: {exc}"
+        lines = desk_evidence.verdict_lines(desk_evidence.load_report())
+        if stale is None and "stale_err" in locals():
+            lines.append(f"archive: unknown \u2014 {stale_err}")
+        else:
+            lines.append(desk_evidence.staleness_line(stale))
+        lines.append(desk_evidence.cost_line())
+        lines.append(desk_evidence.MODE_LINE)
+        self.evidence.setText("\n".join(lines))
+
+    def build_report(self):
+        """Build the Stage 6 report off the GUI thread (about a minute)."""
+        if self._report_busy:
             return
-        # Fail-closed gate: a guard that cannot be evaluated must not be
-        # armed. Guard #4 needs a live calendar; without one, refuse to
-        # enable and say why. All other guards are still checked per order.
-        if not events.calendar_available():
-            self.auto_btn.setText("AUTO-TRADE: OFF")
-            self.auto_status.setText(
-                "refused \u2014 calendar unavailable, guard 4 cannot evaluate")
-            self.chat.add_alert(
-                "AUTO-TRADE REFUSED \u2014 calendar unavailable, "
-                "guard 4 cannot evaluate")
-            return
-        self.autotrader.enable()
-        self.auto_btn.setText("AUTO-TRADE: ON")
-        self.auto_status.setText("on \u2014 guards checked per order")
+        self._report_busy = True
+        self.build_report_btn.setEnabled(False)
+        self.evidence.setText("building report \u2014 "
+                              "python -m harness.report \u2026")
 
-    def _kill_switch(self):
-        self.autotrader.stop()
-        self.auto_btn.setText("AUTO-TRADE: OFF")
-        self.auto_status.setText("STOP \u2014 auto-trade off, broker closed")
-        self.chat.add_alert("STOP \u2014 auto-trade disabled, broker closed.")
+        self._report_thread = QThread(self)
+        self._report_worker = _ReportWorker()
+        self._report_worker.moveToThread(self._report_thread)
+        self._report_thread.started.connect(self._report_worker.run)
+        self._report_worker.finished.connect(self._on_report_built)
+        self._report_thread.start()
 
-    def _on_traded(self, result):
-        self.auto_status.setText(
-            f"order sent: {result.get('direction')} "
-            f"{result.get('volume')} @ {result.get('price')}")
-        self.chat.add_alert(
-            f"DEMO ORDER SENT \u2014 {result.get('direction')} "
-            f"{result.get('volume')} @ {result.get('price')}")
-
-    def _on_trade_refused(self, reason, table):
-        failed = [g for g, ok, _d in table if not ok]
-        self.auto_status.setText(f"refused \u2014 {', '.join(failed)}")
-        self.chat.add_alert(f"AUTO-TRADE REFUSED \u2014 {reason}")
-
-    def _on_auto_disabled(self, reason):
-        self.auto_btn.setText("AUTO-TRADE: OFF")
-        self.auto_status.setText(f"disabled \u2014 {reason}")
-        self.chat.add_alert(f"AUTO-TRADE DISABLED \u2014 {reason}")
+    def _on_report_built(self, ok, detail):
+        if self._report_thread is not None:
+            self._report_thread.quit()
+            self._report_thread.wait(2000)
+        self._report_thread = None
+        self._report_worker = None
+        self._report_busy = False
+        self.build_report_btn.setEnabled(True)
+        if ok:
+            self.chat.add_alert("REPORT BUILT \u2014 logs/report.json")
+        else:
+            self.chat.add_alert(f"REPORT BUILD FAILED \u2014 {detail}")
+        self._update_evidence()
 
     # -- alerts table ------------------------------------------------------
 
     def refresh(self):
         _, pricing_text = monitor.pricing_window()
         self.pricing_label.setText(pricing_text)
+        self._update_evidence()
 
         index_col = (COLUMNS.index("direction")
                      if "direction" in COLUMNS else -1)
@@ -629,7 +665,8 @@ class MainWindow(QMainWindow):
         except (KeyError, IndexError, ValueError):
             self._last_close = None
         chart.draw_chart(self.qt_chart, df=df)
-        self.chart_label.setText(f"{chart.PAIR} \u2014 {self._timeframe} (UTC)")
+        self.chart_label.setText(
+            f"{config.DEFAULT_INSTRUMENT} \u2014 {self._timeframe} (UTC)")
         self._stop_chart_thread()
 
     def _on_chart_error(self, message):
@@ -644,9 +681,10 @@ class MainWindow(QMainWindow):
         if self._chart_thread is not None:
             self._chart_thread.quit()
             self._chart_thread.wait(2000)
+        if self._report_thread is not None:
+            self._report_thread.quit()
+            self._report_thread.wait(2000)
         self.monitor.stop()
-        self.autotrader.disable()
-        autotrade.broker.shutdown()
         self._news_timer.stop()
         if self._news_thread is not None:
             self._news_thread.quit()
