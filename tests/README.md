@@ -119,3 +119,76 @@ moved into a fixture. Compare a live `backtest.py` run against
 today", the latter answers "does the code still produce what the design doc
 claims".
 
+## `test_features.py` — the Stage 5 gate
+
+    python tests/test_features.py     # 36 checks, ~20 s
+
+Twenty-nine of them are synthetic. The last seven are ARCHITECTURE.md §13's
+lookahead row run against the pinned 13,735-row `GC=F` 1h slice:
+`build(frame.iloc[:i+1])[-1] == build(frame)[i]` for every registered feature at
+32 prefixes (`GATE_STRIDE = 431`, deliberately not a multiple of 24 or 7 so the
+sweep lands on a different hour and weekday each time instead of testing one
+hour 32 times). Measured: **0 breaks over 31 features, 12.3 s.**
+
+Three things stop that green from being earned by an empty test:
+
+* `test_a_planted_forward_look_is_caught_by_the_same_gate` registers
+  `Close.shift(-1)/Close - 1` inside the test, runs it through the *same*
+  helper, requires the disagreement, and unregisters it in a `finally`. Caught
+  on 32/32 prefixes; at row 0 the full build says −0.0005 and the prefix build
+  says NaN.
+* `test_no_feature_is_defined_before_it_declares` requires NaN in the first
+  `lookback` rows, and `test_a_declared_lookback_is_not_padding` requires the
+  ten price features to *start* on exactly their declared row — a padded
+  lookback inflates the embargo and hides nothing.
+* The peer columns are gated against a prefix-cut peer context (`_ctx_at`): a
+  peer frame sliced to what could have been read at bar `i` is different context
+  from the whole archive, and gating the whole archive against every prefix
+  would pass trivially. **This is the one non-hermetic input in the file** — it
+  reads `logs/forex.db` through `cross_asset.load_peers`. With no peers archived
+  the sweep drops those 12 columns and still covers every other family; the
+  cross-asset causality tests above stay hermetic.
+
+### What the embargo is for
+
+`test_the_embargo_is_what_separates_the_two_spans` states §7's sentence as a
+number instead of a sentence. A train row spans `[t − lookback, t + horizon]`
+and a test row spans `[j − lookback, j + horizon]`. With `purge=horizon,
+embargo=0`, `label_overlap` is 0 for all five folds and the spans still share
+bars in all five; with `embargo=base.max_lookback()` (=24) both are clear.
+Without any purge, `label_overlap` is exactly `horizon` — so the wired result
+is the wiring, not the split.
+
+### The measured spine read (Stage 5's output, not a discovery)
+
+Grid: terciles of `atr14` (cuts at 8.62 and 17.61 points) × sign of `ret12`,
+scored at `horizon=12` on the pinned slice — 6 buckets, 200 seeded permutations.
+
+| statistic | value |
+| --- | --- |
+| unconditional | +4.8 bps/bar, hit 54.55%, n 13,723, t_naive 5.54, **t_nw 1.94**, eff_n 1,143 |
+| BH on naive p | 4 clear at p<0.05, 3 survive BH, 3 clear the per-bucket Bonferroni floor |
+| BH on Newey-West p | **2** survive: low-ATR/up +11.1 bps (n 2,767, t_nw 3.54), mid-ATR/up +12.4 bps (n 2,443, t_nw 2.83) |
+| placebo, naive p | permuted survivors max 6, mean 3.23 against a 0.30 chance floor → verdict `noise` |
+| placebo, NW p | permuted survivors max 2, mean 0.18 vs 2 real → verdict `noise` |
+| max&#124;t&#124; permutation | real 8.82 naive / 3.54 NW, best of 200 permutations 5.95 / 3.38 → calibrated p 0.005 |
+
+Nothing survives, and the two halves of that sentence carry different weight.
+The permuted grid never reproduces the strongest statistic (p 0.005), but it
+does reproduce the *survivor count* on both p-keys, which is what a grid
+decision is made of — so the pipeline cannot distinguish these two buckets from
+luck at this sample. The naive column is the more useful result: a shuffled grid
+averages 3.23 BH survivors where chance says 0.30, i.e. twelvefold over-rejection
+on 12-bar overlapping labels. That is §3 trap 1 measured on the new features
+instead of argued about. `atr14` and `ret12` are Stage 6 inputs, not findings.
+
+### Peer coverage on the pinned slice
+
+`<label>_ret1` is non-NaN for 94.1% of the window on DXY, Crude and Silver,
+94.0% on US10Y, 100% on SPX and VIX. The 810 missing rows have one cause: the
+first four archives begin 2024-07-10, eight weeks after the window opens. Median
+`age_min` is 0 for the four CME/FX feeds and 450 (SPX) / 460 (US10Y) because
+those only print inside the US session; worst-case age is 3,180–5,610 minutes,
+which is weekends. Stage 6 has to decide whether a 450-minute-old peer print
+counts as context or as noise.
+

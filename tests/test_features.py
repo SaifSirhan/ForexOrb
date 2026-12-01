@@ -4,8 +4,11 @@ The centerpiece is `test_no_feature_can_see_the_future` — ARCHITECTURE.md §13
 lookahead row, `f.compute(df[:i+1]) == f.compute(df)[i]` for every feature and
 every `i`. Everything else in this file exists to make that gate mean something.
 
-Hermetic by construction: the frames are synthetic or come from
-`harness.fixtures.recorded_window()`, never from the live archive.
+Hermetic where it matters: the frames are synthetic or come from
+`harness.fixtures.recorded_window()`. The one exception is the peer context the
+Task 6 sweep needs, which reads the live archive — when it holds no peers the
+sweep drops the cross_asset columns and still covers every other family,
+because those twelve features already have hermetic causality tests above.
 
 Standalone runner (no pytest in this environment): python tests/test_features.py
 """
@@ -573,6 +576,180 @@ def test_cross_asset_reads_no_gold_bars_so_it_adds_no_lookback():
     # embargo must not grow by 24 hours of DXY history it never touches.
     for name in base.names("cross_asset"):
         assert base.REGISTRY[name].lookback == 0, name
+
+
+# ---------------------------------------------------------------- Task 6
+#
+# The section 13 gate. These are the only checks in this file that run against
+# the pinned recorded slice: a lookahead proof means nothing on a 40-bar
+# synthetic ramp, where every feature is defined from bar 0.
+
+_CACHE = {}
+
+
+def _recorded():
+    """(gold slice, peer ctx), read once for the whole file."""
+    if not _CACHE:
+        from harness import fixtures
+        _CACHE["gold"] = fixtures.recorded_window()
+        try:
+            _CACHE["ctx"] = cross_asset.load_peers("1h")
+        except Exception:  # noqa: BLE001 - no archive on a fresh clone
+            _CACHE["ctx"] = {"peers": {}}
+    return _CACHE["gold"], _CACHE["ctx"]
+
+
+# 431 bars apart gives 32 prefixes over 13,735 rows for ~13 s. The stride is
+# deliberately not a multiple of 24 or 7: a round stride would test one hour of
+# the day and one weekday 32 times instead of walking the calendar.
+GATE_STRIDE = 431
+HORIZON = 12
+
+
+def _gate_names():
+    if _recorded()[1]["peers"]:
+        return list(base.names())
+    return [n for n in base.names() if base.REGISTRY[n].family != "cross_asset"]
+
+
+def _ctx_at(ctx, stamp):
+    """Peers cut at `stamp` — exactly what a live run could have read then."""
+    return {"peers": {lbl: pf[pf.index <= stamp] for lbl, pf in ctx["peers"].items()}}
+
+
+def _lookahead_breaks(names, frame, ctx, *, stride=GATE_STRIDE):
+    """Every (feature, row, full, prefix) disagreement, through the build path."""
+    full = base.build(frame, only=names, ctx=ctx)
+    out = []
+    for i in range(0, len(frame), stride):
+        pctx = _ctx_at(ctx, frame.index[i]) if ctx["peers"] else ctx
+        got = base.build(frame.iloc[:i + 1], only=names, ctx=pctx)
+        for name in names:
+            a = float(full[name].iloc[i])
+            b = float(got[name].iloc[-1])
+            if np.isnan(a) != np.isnan(b):
+                out.append((name, i, a, b))
+            elif not np.isnan(a) and abs(a - b) > 1e-12 * max(1.0, abs(a)):
+                out.append((name, i, a, b))
+    return out
+
+
+def test_no_feature_can_see_the_future():
+    frame, ctx = _recorded()
+    names = _gate_names()
+    assert len(names) >= len(base.names()) - 12, (
+        "the sweep has to cover every family; cross_asset is the only one that "
+        "may drop, and only when the archive holds no peers")
+    breaks = _lookahead_breaks(names, frame, ctx)
+    assert not breaks, f"{len(breaks)} lookahead breaks, first: {breaks[:4]}"
+
+
+def test_a_planted_forward_look_is_caught_by_the_same_gate():
+    """Without this the check above could be passing because it measures nothing."""
+    def _next_close(frame):
+        return frame["Close"].shift(-1) / frame["Close"] - 1.0
+
+    base.register(_next_close, name="_probe_next_close", family="probe",
+                  lookback=0)
+    try:
+        frame, ctx = _recorded()
+        breaks = _lookahead_breaks(["_probe_next_close"], frame, ctx)
+        assert breaks, "the gate did not notice a feature reading tomorrow's close"
+        name, i, full_v, prefix_v = breaks[0]
+        assert np.isnan(prefix_v) and not np.isnan(full_v), (
+            "a 1-bar leak must show as defined in the full build and NaN in the "
+            "prefix build, not as a numeric disagreement")
+        assert len(breaks) >= 30, f"only {len(breaks)} prefixes caught it"
+    finally:
+        assert base.unregister("_probe_next_close")
+    assert "_probe_next_close" not in base.REGISTRY
+
+
+def test_no_feature_is_defined_before_it_declares():
+    frame, ctx = _recorded()
+    full = base.build(frame, ctx=ctx)
+    early = {n: base.REGISTRY[n].lookback for n in base.names()
+             if base.REGISTRY[n].lookback
+             and not full[n].iloc[:base.REGISTRY[n].lookback].isna().all()}
+    assert not early, f"defined before its declared lookback: {early}"
+
+
+TIGHT = ("atr14", "realised_vol12", "gap_bars", "ret1", "ret4", "ret12",
+         "ret24", "dist_high24", "dist_low24", "trend_slope10")
+
+
+def test_a_declared_lookback_is_not_padding():
+    """For the price families the lookback is the exact row the feature starts.
+
+    asian_width and the peer columns are absent on purpose: they need a whole
+    session window and a whole peer archive respectively, so their first
+    definition lags the floor. The check above covers those.
+    """
+    frame, ctx = _recorded()
+    full = base.build(frame, ctx=ctx)
+    loose = {}
+    for name in TIGHT:
+        lookback = base.REGISTRY[name].lookback
+        finite = ~np.isnan(full[name].to_numpy(dtype=float))
+        first = int(finite.argmax()) if finite.any() else -1
+        if first != lookback:
+            loose[name] = {"declared": lookback, "first_finite": first}
+    assert not loose, f"declared lookback disagrees with the data: {loose}"
+
+
+def test_the_pinned_slice_builds_every_registered_feature():
+    frame, ctx = _recorded()
+    built = base.build(frame, ctx=ctx)
+    assert list(built.columns) == sorted(
+        base.REGISTRY, key=lambda k: (base.REGISTRY[k].family, k))
+    assert built.index.equals(frame.index)
+    assert base.max_lookback() == 24, base.max_lookback()
+    dead = {n: float(np.isnan(c.to_numpy(dtype=float)).mean())
+            for n, c in built.items()
+            if np.isnan(c.to_numpy(dtype=float)).mean() > 0.5}
+    assert not dead, f"a feature is more than half empty on the record: {dead}"
+
+
+def _span_clear(train, test, *, lookback, horizon):
+    """Whether the two bars' spans can share a bar at all.
+
+    A train row spans [t - lookback, t + horizon] and a test row spans
+    [j - lookback, j + horizon], so nothing is shared once
+    test[0] - train[-1] > lookback + horizon. That is section 7's "embargo
+    extends the purge by the longest feature lookback" written as a number.
+    """
+    return int(test[0]) - int(train[-1]) - (lookback + horizon)
+
+
+def test_the_embargo_is_what_separates_the_two_spans():
+    from harness import splits
+
+    frame, _ctx = _recorded()
+    lookback = base.max_lookback()
+    assert lookback > 0
+
+    wired = splits.walk_forward(len(frame), min_train=2000, folds=5,
+                                purge=HORIZON, embargo=lookback)
+    for fold in wired:
+        assert splits.label_overlap(fold["train"], fold["test"], HORIZON) == 0
+        assert _span_clear(fold["train"], fold["test"], lookback=lookback,
+                           horizon=HORIZON) > 0, fold["fold"]
+
+    # Purge alone answers the label and nothing else, which is the half of the
+    # claim the embargo carries. If embargo=0 also came out clear, the wired
+    # assertion above would be proving the split, not the wiring.
+    purge_only = splits.walk_forward(len(frame), min_train=2000, folds=5,
+                                     purge=HORIZON, embargo=0)
+    assert all(splits.label_overlap(f["train"], f["test"], HORIZON) == 0
+               for f in purge_only)
+    still_touching = [f["fold"] for f in purge_only
+                      if _span_clear(f["train"], f["test"], lookback=lookback,
+                                     horizon=HORIZON) <= 0]
+    assert still_touching == [0, 1, 2, 3, 4], still_touching
+
+    naked = splits.walk_forward(len(frame), min_train=2000, folds=5)
+    assert all(splits.label_overlap(f["train"], f["test"], HORIZON) == HORIZON
+               for f in naked), "an unpurged split should leak exactly horizon"
 
 
 def main():
