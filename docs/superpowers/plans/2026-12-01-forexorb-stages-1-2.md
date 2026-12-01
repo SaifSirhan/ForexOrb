@@ -225,9 +225,16 @@ def test_price_decimals_is_derived_not_declared():
 
 
 def test_price_decimals_formula_matches_forex_conventions():
-    """The derivation reproduces every convention the project used by hand."""
+    """The derivation reproduces every convention the project used by hand.
+
+    The epsilon is subtracted, not added: -log10(0.10) is exactly 1.0 and
+    ceil() of an exact integer must stay on that integer. Rounding error in
+    log10 goes the other way (-log10(0.0001) can come back as 3.9999999),
+    which is what the epsilon is there to absorb. Found by running it: with
+    +1e-9 every derived count came out one digit too high.
+    """
     for tick, want in ((0.10, 2), (0.01, 3), (0.001, 4), (0.0001, 5)):
-        got = max(0, int(math.ceil(-math.log10(tick) + 1e-9)) + 1)
+        got = max(0, int(math.ceil(-math.log10(tick) - 1e-9)) + 1)
         assert got == want, (tick, got, want)
 
 
@@ -502,7 +509,7 @@ def price_decimals(symbol):
     reproduces the values config.py and the alerter declared by hand.
     """
     tick = tick_usd(symbol)
-    return max(0, int(math.ceil(-math.log10(tick) + 1e-9)) + 1)
+    return max(0, int(math.ceil(-math.log10(tick) - 1e-9)) + 1)
 
 
 # -- timeframes ------------------------------------------------------------
@@ -618,10 +625,13 @@ PRICE_DECIMALS = {s: price_decimals(s) for s in PIP_SIZE_BY_PAIR}
 DEFAULT_PIP_SIZE = 0.0001          # the value that made gold look 1000x wider
 
 # The alerter predates the registry and is 1h-only end to end; it moves to an
-# explicit timeframe in Task 3.
+# explicit timeframe in Task 3. HISTORY_PERIOD stays a literal, NOT
+# yf_args("1h")[1]: that returns "1mo" (a chart-sized window), while the
+# alerter deliberately asks for 5d because that is all the Asian range needs.
+# Deriving it here would sextuple a live fetch window in a units refactor.
 TIMEFRAME = "1h"
 INTERVAL_MINUTES = tf_minutes(TIMEFRAME)
-HISTORY_PERIOD = yf_args(TIMEFRAME)[1]
+HISTORY_PERIOD = "5d"
 ```
 
 - [ ] **Step 4: Run the tests**
@@ -1083,11 +1093,16 @@ unchanged, so their version must stay unchanged.
 ([forex_alert.py:129](../../forex_alert.py)) — one timeframe encoded three ways. Name it once:
 
 ```python
-ALERT_TIMEFRAME = "1h"          # the Asian-range breakout is measured on H1 bars
-_ALERT_INTERVAL, _ALERT_PERIOD = config.yf_args(ALERT_TIMEFRAME)
+ALERT_TIMEFRAME = "1h"                                  # breakout is measured on H1 bars
+ALERT_INTERVAL = config.yf_args(ALERT_TIMEFRAME)[0]     # "1h"
+# Extra history so a full Asian session is always covered even with weekend
+# gaps or a short previous trading day. Deliberately NOT the registry's chart
+# period for 1h ("1mo"): 5d is what the alerter has always asked for, and
+# silently widening a live fetch window during a units refactor is not a refactor.
+ALERT_HISTORY_PERIOD = "5d"
 ```
 
-at module level, then use `interval=_ALERT_INTERVAL, period=_ALERT_PERIOD` in `fetch_h1` and
+at module level, then use `interval=ALERT_INTERVAL, period=ALERT_HISTORY_PERIOD` in `fetch_h1` and
 `pd.Timedelta(minutes=config.tf_minutes(ALERT_TIMEFRAME))` in `closed_candles`. Replace the two
 `config.PAIR_LABELS.get(pair, pair)` reads ([forex_alert.py:244](../../forex_alert.py),
 [forex_alert.py:282](../../forex_alert.py)) with `config.label(pair)`, and the loop at
