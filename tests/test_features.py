@@ -24,10 +24,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from features import base  # noqa: E402
 from features import timing  # noqa: E402
+from features import momentum  # noqa: E402
 from features import volatility  # noqa: E402
 
 import ledger  # noqa: E402
 import config  # noqa: E402
+import patterns  # noqa: E402
 
 
 def _frame(n=40, *, tz="UTC", columns=("Open", "High", "Low", "Close")):
@@ -343,6 +345,76 @@ def test_volatility_lookbacks_match_their_dependencies():
         assert base.REGISTRY[name].lookback == lb, (
             name, base.REGISTRY[name].lookback, lb)
     assert base.max_lookback(base.names("volatility")) == 20
+
+
+def _ramp(n=40, start=2000.0, step=2.0):
+    """_frame ramps every column by construction; this makes a known price step."""
+    idx = pd.date_range("2024-05-16 00:00", periods=n, freq="h", tz="UTC")
+    close = start + step * np.arange(n, dtype=float)
+    return pd.DataFrame({"Open": close, "High": close + 0.5, "Low": close - 0.5,
+                         "Close": close}, index=idx)
+
+
+def test_ret_features_are_backward_and_exact():
+    frame = _ramp(40, 2000.0, 2.0)
+    out = base.build(frame, only=["ret1", "ret4", "ret12", "ret24"])
+    for name, n in (("ret1", 1), ("ret4", 4), ("ret12", 12), ("ret24", 24)):
+        col = out[name]
+        assert col.iloc[:n].isna().all(), f"{name} is defined before {n} bars"
+        assert abs(col.iloc[n] - np.log((2000.0 + 2.0 * n) / 2000.0)) < 1e-12, (
+            name, col.iloc[n])
+        assert col.iloc[n:].gt(0).all(), f"{name} went negative on a rising close"
+
+
+def test_dist_high_and_low_point_at_the_prior_window_only():
+    """Positive means this bar cleared the lookback; the spike sits outside."""
+    closes = np.array([100.0] * 24 + [150.0] + [100.0] * 10)
+    idx = pd.date_range("2024-05-16 00:00", periods=len(closes), freq="h", tz="UTC")
+    frame = pd.DataFrame({"Open": closes, "High": closes + 1, "Low": closes - 1,
+                          "Close": closes}, index=idx)
+    out = base.build(frame, only=["dist_high24", "dist_low24"])
+    assert out["dist_high24"].iloc[:24].isna().all()
+    # bar 24 is the spike: it cleared a flat 100 field by +50.
+    assert out["dist_high24"].iloc[24] == 50.0, out["dist_high24"].iloc[24]
+    assert out["dist_low24"].iloc[24] == 50.0
+    # bar 30 sits under it again, and the window still holds the spike
+    # (bars 6..29), so the distance goes negative rather than resetting.
+    assert out["dist_high24"].iloc[30] == -50.0, out["dist_high24"].iloc[30]
+    assert out["dist_low24"].iloc[30] == 0.0
+
+
+def test_trend_slope_is_the_real_ols_slope():
+    frame = _ramp(40, 2000.0, 2.0)
+    col = base.build(frame, only=["trend_slope10"])["trend_slope10"]
+    assert col.iloc[:patterns.TREND_LOOKBACK - 1].isna().all()
+    assert col.iloc[patterns.TREND_LOOKBACK:].notna().all()
+    assert abs(col.iloc[12] - 2.0) < 1e-9, col.iloc[12]
+
+    rng = np.random.default_rng(3)
+    n = 60
+    idx = pd.date_range("2024-05-16 00:00", periods=n, freq="h", tz="UTC")
+    walk = 2000 + np.cumsum(rng.normal(0, 5, n))
+    messy = pd.DataFrame({"Open": walk, "High": walk + 1, "Low": walk - 1,
+                          "Close": walk}, index=idx)
+    got = base.build(messy, only=["trend_slope10"])["trend_slope10"]
+    k = patterns.TREND_LOOKBACK
+    for i in (12, 30, 59):
+        want = float(np.polyfit(np.arange(k), walk[i - k + 1:i + 1], 1)[0])
+        assert abs(got.iloc[i] - want) < 1e-9, (i, got.iloc[i], want)
+
+
+def test_momentum_lookbacks_and_no_forward_names():
+    want = {"ret1": 1, "ret4": 4, "ret12": 12, "ret24": 24,
+            "dist_high24": 24, "dist_low24": 24,
+            "trend_slope10": patterns.TREND_LOOKBACK - 1}
+    for name, lb in want.items():
+        assert base.REGISTRY[name].lookback == lb, (
+            name, base.REGISTRY[name].lookback, lb)
+    # labels/triple_barrier.py owns the forward view. A feature that reads
+    # tomorrow's close would make every OOS number in the report a fiction, so
+    # the name itself is not allowed anywhere in the registry.
+    forward = [n for n in base.REGISTRY if n.startswith(("fwd_", "next_", "future_"))]
+    assert not forward, forward
 
 
 def main():
