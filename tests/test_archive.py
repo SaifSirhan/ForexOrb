@@ -195,6 +195,92 @@ def test_sync_all_covers_targets_and_peers():
         _cleanup(path)
 
 
+# -- staleness gate --------------------------------------------------------
+
+def test_fresh_archive_allows_alerts():
+    """Bars at 06:00/07:00/08:00 against a 09:00 anchor: one bar late, inside
+    the two-interval tolerance."""
+    conn, path = _db()
+    try:
+        archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                     fetch=lambda **kw: _frame("2026-12-01 06:00", 3))
+        ok, why = archive.can_alert("GC=F", "1h", conn=conn, now=NOW)
+        assert ok, why
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_two_intervals_old_degrades():
+    """The threshold is deliberately 2x, not 1x: one late bar is feed latency,
+    two is the loop being dead."""
+    conn, path = _db()
+    try:
+        old = NOW - timedelta(hours=5)
+        archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                     fetch=lambda **kw: _frame(old.strftime("%Y-%m-%d %H:%M"), 3))
+        info = archive.staleness("GC=F", "1h", conn=conn, now=NOW)
+        assert info["state"] == "DEGRADED", info
+        assert info["threshold"] == 7200, info
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_empty_database_degrades():
+    conn, path = _db()
+    try:
+        info = archive.staleness("GC=F", "1h", conn=conn, now=NOW)
+        assert info["state"] == "EMPTY", info
+        ok, why = archive.can_alert("GC=F", "1h", conn=conn, now=NOW)
+        assert not ok
+        assert why, "a refusal must always explain itself"
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_weekend_does_not_read_as_stale():
+    """The bug the anchor exists to prevent: over a Sunday, age must be
+    measured from Friday's close, not from the wall clock. Without this the
+    gate fires every weekend and gets switched off, which is how the original
+    failure stayed invisible."""
+    conn, path = _db()
+    friday = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+    sunday = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    try:
+        archive.sync("GC=F", "1h", conn=conn, now=friday,
+                     fetch=lambda **kw: _frame("2026-12-04 17:00", 3))
+        info = archive.staleness("GC=F", "1h", conn=conn, now=sunday)
+        assert info["state"] == "FRESH", (
+            f"weekend read as {info['state']} at age "
+            f"{info['age_seconds']}s against threshold {info['threshold']}s")
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_the_real_outage_shape_is_caught():
+    """The recorded failure: 54 days old. The gate must name the age in the
+    units a human acts on, not just say DEGRADED."""
+    conn, path = _db()
+    try:
+        old = NOW - timedelta(days=54)
+        archive.sync("GC=F", "1h", conn=conn, now=old,
+                     fetch=lambda **kw: _frame((old - timedelta(hours=2))
+                                               .strftime("%Y-%m-%d %H:%M"), 3))
+        info = archive.staleness("GC=F", "1h", conn=conn, now=NOW)
+        assert info["state"] == "DEGRADED", info
+        assert info["age_seconds"] > 53 * 86400, info
+        ok, why = archive.can_alert("GC=F", "1h", conn=conn, now=NOW)
+        assert not ok
+        # The refusal quotes the same number the dict reports, in hours.
+        assert f"{info['age_seconds'] / 3600:.1f}" in why, why
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

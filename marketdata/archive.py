@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import bars
 import config
 import store
+from marketdata import schedule
 
 # Extra days requested beyond the measured gap, so a bar that closed seconds
 # ago and any provider-side rounding cannot leave a one-bar hole.
@@ -164,3 +165,61 @@ def sync_all(tfs=None, symbols=None, conn=None, now=None, fetch=None):
     finally:
         if own_conn:
             conn.close()
+
+
+# Bars we tolerate missing before calling the archive dead. One late bar is
+# provider latency; two means nothing is driving the fetch, which is exactly
+# how the project sat on 54-day-old data with a healthy feed.
+_STALENESS_MULTIPLIER = 2
+
+
+def staleness(symbol=None, tf=None, conn=None, now=None):
+    """How far behind the newest bar is, measured from when the market last owed us one.
+
+    The anchor is what makes this usable rather than decorative. Against the
+    wall clock, every weekend and every 21:00 rollover reads DEGRADED, and a
+    gate that cries on Saturday is a gate that gets switched off.
+    """
+    symbol = symbol or config.DEFAULT_INSTRUMENT
+    tf = tf or config.DEFAULT_TIMEFRAME
+    now = now or datetime.now(timezone.utc)
+    own_conn = conn is None
+    if own_conn:
+        conn = store.connect()
+    try:
+        span = store.bar_span(conn, symbol, tf)
+    finally:
+        if own_conn:
+            conn.close()
+
+    threshold = config.tf_seconds(tf) * _STALENESS_MULTIPLIER
+    anchor = schedule.expected_anchor(tf, now)
+    out = {"state": "EMPTY", "age_seconds": None, "threshold": threshold,
+           "last_ts": span["last_ts"],
+           "anchor": anchor.strftime("%Y-%m-%d %H:%M UTC"),
+           "why": "no bars stored"}
+
+    if span["last_ts"] is None:
+        return out
+
+    last_dt = datetime.fromtimestamp(int(span["last_ts"]), timezone.utc)
+    age = int((anchor - last_dt).total_seconds())
+    out["age_seconds"] = max(0, age)
+    if age > threshold:
+        out["state"] = "DEGRADED"
+        out["why"] = (f"newest bar is {age / 3600:.1f} h behind the anchor; "
+                      f"limit is {threshold / 3600:.1f} h")
+    else:
+        out["state"] = "FRESH"
+        out["why"] = f"newest bar within {threshold / 3600:.1f} h"
+    return out
+
+
+def can_alert(symbol=None, tf=None, conn=None, now=None):
+    """(ok, why). Every refusal names the age, so the log says what is wrong.
+
+    Silence is what let 54 days of stale data look like a working system.
+    """
+    info = staleness(symbol=symbol, tf=tf, conn=conn, now=now)
+    ok = info["state"] == "FRESH"
+    return ok, f"{info['state']}: {info['why']}"

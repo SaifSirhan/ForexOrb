@@ -25,7 +25,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from dotenv import load_dotenv
 
 import config
-from marketdata import schedule
+from marketdata import archive, schedule
 
 log = logging.getLogger("forex_alert")
 
@@ -338,6 +338,16 @@ def run_check() -> None:
     if not schedule.is_market_open(now):
         log.info("market closed at %s UTC - nothing to check",
                  now.strftime("%Y-%m-%d %H:%M:%S"))
+        return
+
+    # Checked once, before the pair loop: archive freshness is a property of
+    # the feed, not of each pair, so a per-pair check would let a stale 1h
+    # series alert on one pair and refuse on another. ALERT_TIMEFRAME rather
+    # than a literal so the gate reads the same series the alerter trades.
+    ok, why = archive.can_alert(tf=ALERT_TIMEFRAME)
+    if not ok:
+        log.error("archive %s - suppressing alerts: %s",
+                  "empty" if "EMPTY" in why else "stale", why)
         return
 
     token, chat_id = load_secrets()
