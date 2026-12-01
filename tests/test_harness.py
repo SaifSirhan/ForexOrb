@@ -175,6 +175,192 @@ def test_describe_reports_the_gap_a_reader_could_audit():
     assert "train=" in text and "test=" in text and "gap=18" in text
 
 
+import math  # noqa: E402
+import types  # noqa: E402
+
+import ledger  # noqa: E402
+from harness import grid, metrics  # noqa: E402
+
+
+def test_zero_is_a_miss_not_a_win():
+    # backtest.outcome scores `signed > 0`, so a flat bar is not a win.
+    assert metrics.hit_rate(np.array([1.0, 0.0, -1.0])) == 1.0 / 3.0
+    assert metrics.hit_rate([0.0, 0.0]) == 0.0
+
+
+def test_effective_n_matches_the_recorded_shrinkage():
+    assert metrics.effective_n(2813, 12) == 2813 // 12 == 234
+    assert metrics.effective_n(29, 1) == 29
+    assert metrics.effective_n(5, 12) == 1
+
+
+def test_profit_factor_and_drawdown_agree_with_the_ledger():
+    pnls = fixtures.recorded_pnls()
+    ours = {"pf": metrics.profit_factor(pnls),
+            "dd": metrics.max_drawdown(pnls),
+            "wr": metrics.hit_rate(pnls)}
+    trades = [types.SimpleNamespace(pnl=p, prior_status=None, exit_ts=1_700_000_000 + k)
+              for k, p in enumerate(pnls)]
+    theirs = ledger.stats(trades, only_counted=True)
+    assert math.isclose(ours["pf"], theirs["profit_factor"], rel_tol=1e-9)
+    assert math.isclose(ours["dd"], theirs["max_drawdown"], rel_tol=1e-9)
+    assert math.isclose(ours["wr"], theirs["win_rate"], rel_tol=1e-9)
+
+
+def test_iid_interval_defers_to_the_ledger():
+    # One bootstrap for the live number, not two that can drift apart.
+    pnls = fixtures.recorded_pnls()[:200]
+    assert metrics.iid_mean_ci(pnls, n_boot=500, seed=3) == \
+        ledger.expectancy_interval(pnls, n_boot=500, seed=3)
+    assert metrics.iid_mean_ci is ledger.expectancy_interval
+
+
+def test_block_bootstrap_widens_when_the_overlap_is_real():
+    # The case the module exists for, built rather than asserted: 12-bar
+    # returns of a random walk share 11 of 12 bars with their neighbour, so an
+    # iid resample pulls each shock apart and reports the tighter interval.
+    # Two independent corrections must then agree - HAC analytically, blocks
+    # by resampling - or neither is trustworthy.
+    rng = np.random.default_rng(5)
+    h, n = 12, 20000
+    prices = np.cumsum(rng.normal(size=n + h))
+    fwd = prices[h:] - prices[:-h]
+    lo_i, hi_i = metrics.iid_mean_ci(fwd, n_boot=2000, seed=0)
+    lo_b, hi_b = metrics.block_mean_ci(fwd, block=h, n_boot=2000, seed=0)
+    width_iid = hi_i - lo_i
+    width_block = hi_b - lo_b
+    ratio = width_block / width_iid
+    assert ratio > 1.5, ratio
+    se_naive = fwd.std(ddof=1) / math.sqrt(len(fwd))
+    se_nw, used = metrics.newey_west_se(fwd, lags=h - 1)
+    assert used == h - 1
+    assert abs(se_nw / se_naive - ratio) / ratio < 0.25, (se_nw / se_naive, ratio)
+    # Both intervals are seeded and stable, so a report can cite them twice.
+    assert metrics.block_mean_ci(fwd, block=h, n_boot=2000, seed=0) == (lo_b, hi_b)
+
+
+def test_block_bootstrap_is_reproducible_from_its_seed():
+    vals = list(np.repeat([1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0], 5))
+    a = metrics.block_mean_ci(vals, block=5, n_boot=300, seed=11)
+    b = metrics.block_mean_ci(vals, block=5, n_boot=300, seed=11)
+    assert a == b, (a, b)
+    # A block of 1 with no wrap-around is an iid resample of the same length,
+    # so the two intervals must land in the same place within seed noise.
+    lo1, hi1 = metrics.block_mean_ci(vals, block=1, n_boot=4000, seed=11)
+    lo0, hi0 = metrics.iid_mean_ci(vals, n_boot=4000, seed=11)
+    assert abs(lo1 - lo0) < 0.3 and abs(hi1 - hi0) < 0.3, ((lo0, hi0), (lo1, hi1))
+
+
+def test_newey_west_moves_with_the_sign_of_the_autocorrelation():
+    # Blocks of 4 identical values: lag-1 products are positive (within a
+    # block) far more often than negative, so a lag-1 HAC SE must widen.
+    pos = np.repeat([1.0, -1.0, 2.0, -2.0, 3.0, -3.0], 4)
+    se_naive = pos.std(ddof=1) / math.sqrt(len(pos))
+    se_wide, used = metrics.newey_west_se(pos, lags=1)
+    assert used == 1
+    assert se_wide > se_naive, "positive serial correlation must widen the SE"
+    _, used3 = metrics.newey_west_se(pos, lags=3)
+    assert used3 == 3
+
+    alt = np.array([1.0, -1.0] * 24)
+    se_narrow, _ = metrics.newey_west_se(alt, lags=1)
+    assert se_narrow < alt.std(ddof=1) / math.sqrt(len(alt)), \
+        "an alternating series is anti-correlated; the SE must narrow"
+
+
+def test_newey_west_matches_the_closed_form_on_ar1():
+    # For AR(1) with coefficient rho, the infinite-lag HAC variance of the
+    # mean is sigma^2/n * (1+rho)/(1-rho). A long sample must approach it.
+    rng = np.random.default_rng(7)
+    rho, n = 0.5, 200_000
+    e = rng.normal(size=n)
+    x = np.empty(n)
+    x[0] = e[0]
+    for k in range(1, n):
+        x[k] = rho * x[k - 1] + e[k]
+    se_hac, _ = metrics.newey_west_se(x, lags=200)
+    se_iid = x.std(ddof=1) / math.sqrt(n)
+    theory = math.sqrt((1 + rho) / (1 - rho))
+    assert abs(se_hac / se_iid - theory) / theory < 0.05, (se_hac / se_iid, theory)
+
+
+def test_lags_default_to_one_less_than_the_horizon():
+    vals = np.array([0.5, -0.2, 0.9, 0.1, -0.6, 0.3, 0.4, -0.1] * 4)
+    s12 = metrics.fast_stats(vals, horizon=12)
+    assert s12["lags"] == 11
+    assert s12["eff_n"] == len(vals) // 12 == 2
+    # lags can never exceed n-1, or the kernel would read past the sample.
+    assert metrics.newey_west_se(vals, lags=999)[1] == len(vals) - 1
+    # A non-overlapping series needs no correction, so the two SEs are one
+    # number. This is the identity that proves the kernel is doing work at
+    # h>1 rather than rescaling everything.
+    s1 = metrics.fast_stats(vals, horizon=1)
+    assert s1["lags"] == 0
+    assert math.isclose(s1["se_nw"], s1["se_naive"], rel_tol=1e-12)
+    assert math.isclose(s1["t_nw"], s1["t_naive"], rel_tol=1e-12)
+
+
+def test_fast_stats_reproduces_the_recorded_naive_t():
+    # §3 trap 1 measured Tuesday +12h as n=2813, +14.25 bps, naive t=7.70.
+    frame = fixtures.recorded_window()
+    closes = frame["Close"].to_numpy()
+    fwd = np.array(grid.forward(closes, 12))
+    masks = dict(grid.bucket_masks(frame.index, warmup=12, n=len(frame)))
+    s = metrics.fast_stats(fwd[masks["weekday 1"]], horizon=12)
+    rec = fixtures.record()["tuesday"]
+    assert s["n"] == rec["n"]
+    assert abs(s["mean"] * 1e4 - rec["mean_bps"]) < 0.05
+    assert abs(s["t_naive"] - rec["t_naive"]) < rec["tol_t"]
+    assert abs(s["hit_rate"] - rec["win_rate"]) < 0.001
+    # The whole point of the module: the corrected t is far smaller.
+    assert s["t_nw"] < rec["t_naive"] / 2, s["t_nw"]
+    assert s["eff_n"] == rec["eff_n"]
+
+
+def test_grid_covers_24_hours_and_5_weekdays():
+    frame = fixtures.recorded_window()
+    masks = grid.bucket_masks(frame.index, warmup=12, n=len(frame))
+    assert len(masks) == 29
+    hours = [k for k, _ in masks if k.startswith("hour ")]
+    days = [k for k, _ in masks if k.startswith("weekday ")]
+    assert len(hours) == 24 and len(days) == 5
+    rows = grid.grid_stats(frame["Close"].to_numpy(), frame.index, 12)
+    rec = fixtures.record()["buckets"]
+    assert len(rows) == rec["m"]
+    assert sum(1 for r in rows if r["p_naive"] < 0.05) == rec["naive_clear"]["12"]
+    assert all(r["n"] >= 1 for r in rows)
+
+
+def test_grid_drops_the_warmup_and_the_unmeasurable_tail():
+    frame = fixtures.recorded_window()
+    rows = {r["key"]: r for r in grid.grid_stats(frame["Close"].to_numpy(),
+                                                 frame.index, 12)}
+    assert rows["hour 21"]["n"] == fixtures.record()["rollover"]["n"]
+    assert abs(rows["hour 21"]["mean_bps"] - fixtures.record()["rollover"]["mean_bps"]) < 0.5
+    # Weekdays have ~5x the rows of one hour; if the tail were not trimmed
+    # the two would be inconsistent with the record.
+    assert abs(rows["weekday 1"]["n"] - 2813) < 20
+
+
+def test_summary_adds_the_intervals_without_changing_fast_stats():
+    pnls = fixtures.recorded_pnls()
+    s = metrics.summary(pnls, horizon=12, n_boot=400, seed=0)
+    fast = metrics.fast_stats(pnls, horizon=12)
+    for key in ("n", "mean", "t_naive", "p_naive", "t_nw", "eff_n", "hit_rate"):
+        assert s[key] == fast[key], key
+    lo_i, hi_i = s["ci_iid"]
+    lo_b, hi_b = s["ci_block"]
+    assert lo_i < s["mean"] < hi_i and lo_b < s["mean"] < hi_b
+    # Which interval is wider is a property of the data, not a rule. Measured
+    # on the 602 pinned trades the block CI is 0.90x the iid width, because a
+    # trade series ordered by exit time carries almost no serial dependence
+    # (lag-1 autocorrelation -0.105, every other lag within noise) - there is
+    # nothing for blocks to preserve. Asserting they agree, not that one wins.
+    ratio = (hi_b - lo_b) / (hi_i - lo_i)
+    assert 0.5 < ratio < 2.0, (s["ci_iid"], s["ci_block"], ratio)
+    assert s["n_boot"] == 400 and s["seed"] == 0
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
