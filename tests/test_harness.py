@@ -536,6 +536,122 @@ def test_correct_grid_survives_the_unmeasurable_buckets():
     assert outn["floor_clear"] == 0
 
 
+from harness import placebo, repro  # noqa: E402
+
+
+def test_permutation_preserves_bucket_sizes_exactly():
+    ids = np.array([0, 0, 0, 1, 1, 2, 2, 2, 2, 3] * 7)
+    perm = placebo.permute_groups(ids, seed=11)
+    assert sorted(perm.tolist()) == sorted(ids.tolist())
+    assert (np.bincount(perm) == np.bincount(ids)).all()
+    assert placebo.permute_groups(ids, seed=11).tolist() == perm.tolist()
+    assert placebo.permute_groups(ids, seed=12).tolist() != perm.tolist()
+
+
+def test_a_planted_effect_survives_the_real_grid_and_dies_permuted():
+    rng = np.random.default_rng(4)
+    n, k = 2000, 20
+    ids = rng.integers(0, k, size=n)
+    vals = rng.normal(0.0, 1.0, size=n)
+    vals[ids == 7] += 2.5                       # a large, real bucket
+    real_t = max(abs(metrics.fast_stats(vals[ids == b], horizon=1)["t_naive"])
+                 for b in range(k))
+    perm_t = placebo.max_abs_t(vals, ids, n_perm=25, seed=5)
+    assert real_t > 15, real_t
+    assert len(perm_t) == 25
+    assert placebo.max_abs_t(vals, ids, n_perm=5, seed=5) == perm_t[:5]
+    # Permuting the memberships does not destroy the planted rows, it
+    # redistributes them, so the best lucky bucket reaches |t| ~4.4 against
+    # the real ~17. The comparison is therefore the calibrated one: no
+    # permutation in 25 came close, and the test says that as a p-value
+    # instead of pretending a magic ceiling is the statistic.
+    assert max(perm_t) < real_t / 3, (max(perm_t), real_t)
+    p = placebo.max_t_pvalue(real_t, perm_t)
+    assert p == 1 / 26, p                       # 1 hit in 26 = the real grid
+    assert placebo.max_t_pvalue(real_t, [real_t]) == 1.0
+    assert placebo.max_t_pvalue(1.0, [0.5, 0.4]) == 1 / 3
+    try:
+        placebo.max_t_pvalue(1.0, [])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for no permutations")
+
+
+def test_pure_noise_sits_at_the_chance_floor():
+    rng = np.random.default_rng(9)
+    n, k = 1500, 29
+    ids = rng.integers(0, k, size=n)
+    vals = rng.normal(0.0, 1.0, size=n)
+    counts = placebo.survivor_counts(vals, ids, horizon=1, n_perm=40, seed=3)
+    assert len(counts) == 40
+    assert max(counts) <= k
+    # Measured, not assumed: BH rejected nothing in any of the 40 shuffled
+    # grids of pure noise, so the placebo sits far below the naive 1.45-bucket
+    # floor of §3 - which is precisely what the correction is for.
+    assert np.mean(counts) < correction.expected_false_positives(k), counts
+    assert max(counts) == 0, counts
+    # A grid with no real survivors cannot be called clean: the pipeline had
+    # nothing to distinguish, and the verdict has to say so.
+    label, detail = placebo.verdict(0, counts, m_buckets=k)
+    assert label == "noise", (label, detail)
+    real_max = max(abs(metrics.fast_stats(vals[ids == b], horizon=1)["t_naive"])
+                   for b in range(k))
+    p = placebo.max_t_pvalue(real_max,
+                             placebo.max_abs_t(vals, ids, n_perm=20, seed=7))
+    assert p > 0.05, (real_max, p)
+
+
+def test_verdict_names_a_grid_that_cannot_distinguish_signal_from_shuffle():
+    label, detail = placebo.verdict(2, [2, 3, 1, 2], m_buckets=29)
+    assert label == "noise" and "vs 2 real" in detail
+    label, detail = placebo.verdict(9, [1, 1, 1, 1], m_buckets=29)
+    assert label == "clean", detail
+    label, detail = placebo.verdict(9, [8, 8, 8, 8], m_buckets=29)
+    assert label == "inflated", detail
+    assert placebo.verdict(9, [], m_buckets=29)[0] == "insufficient"
+
+
+def test_placebo_refuses_a_single_bucket():
+    try:
+        placebo.survivor_counts([1.0, 2.0, 3.0], [0, 0, 0], n_perm=2)
+    except ValueError as exc:
+        assert "2 buckets" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for a one-bucket grid")
+
+
+def test_repro_reports_every_recorded_anchor():
+    lines = repro.anchors()
+    assert [ln["key"] for ln in lines][:16] == repro.KEYS
+    assert len(lines) == 19, "16 record anchors plus 3 new, labelled claims"
+    assert all(ln["ok"] for ln in lines), [ln for ln in lines if not ln["ok"]]
+    assert all(ln["extra"] == "new" for ln in lines[16:])
+    assert all(ln["extra"] is None for ln in lines[:16])
+    # The three new rows are labelled as claims, never smuggled in as record.
+    assert {ln["record"] for ln in lines[16:]} == {"not in the record"}
+
+
+def test_repro_tolerances_are_tight():
+    # A gate that accepts any delta is decoration. The counts are exact, and
+    # the float anchors are pinned to the third decimal or better.
+    tol = {ln["key"]: abs(ln["delta"]) for ln in repro.anchors()[:16]}
+    for key in ("engulf.n", "ledger.n", "tuesday.n", "tuesday.eff_n",
+                "buckets.clear", "rollover.n"):
+        assert tol[key] == 0, (key, tol[key])
+    for key in ("engulf.rate", "engulf.base", "tuesday.win_rate"):
+        assert tol[key] < 0.001, (key, tol[key])
+    for key in ("ledger.ci_low", "ledger.ci_high", "ledger.mean",
+                "tuesday.mean_bps", "tuesday.t_naive", "rollover.mean_bps"):
+        assert tol[key] < 0.05, (key, tol[key])
+    # The only slack in the gate is the disclosed bar-count band.
+    assert tol["window.bars"] == 14
+
+
+def test_repro_exits_zero_when_the_record_holds():
+    assert repro.main([]) == 0
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
