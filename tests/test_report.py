@@ -762,6 +762,167 @@ def test_incremental_is_oos_mean_minus_rung2():
     assert inc["weekday 2"] < 0.0, "a plain weekday should trail the pick"
 
 
+# --- the report: ranking, caveats, decision evidence, the golden file ------
+
+import json  # noqa: E402
+import tempfile  # noqa: E402
+
+GOLDEN = os.path.join(_ROOT, "tests", "fixtures", "report_v1.json")
+
+
+def test_rank_orders_primary_by_mean_net_ticks_then_n():
+    rows = [
+        {"key": "b", "side": "LONG", "horizon": 12, "primary": True,
+         "n": 500, "mean_net_ticks": 1.0},
+        {"key": "a", "side": "LONG", "horizon": 12, "primary": True,
+         "n": 500, "mean_net_ticks": 2.0},
+        {"key": "c", "side": "LONG", "horizon": 24, "primary": True,
+         "n": 900, "mean_net_ticks": 1.0},
+        {"key": "d", "side": "SHORT", "horizon": 12, "primary": False,
+         "n": 999, "mean_net_ticks": 9.0},
+        {"key": "e", "side": "LONG", "horizon": 12, "primary": True,
+         "n": 100, "mean_net_ticks": float("nan")},
+    ]
+    ranked = report.rank(rows)
+    # Primary family first (the NaN-mean primary row still outranks an
+    # exploratory one), then mean_net_ticks desc, n desc, key asc.
+    assert [r["key"] for r in ranked] == ["a", "c", "b", "e", "d"], \
+        [r["key"] for r in ranked]
+
+
+def test_caveats_name_the_thin_rollover_and_definition_lines():
+    from harness import fixtures
+    frame = fixtures.recorded_window()
+    feat = base.build(frame, only=report._non_peer_names())
+    pops = cand.populations(feat)
+    bank = econ.label_bank(frame, sides=("LONG",), horizons=(12,))
+    out = report.caveats(pops, feat, bank, symbol="GC=F", tf="1h")
+    text = "\n".join(out)
+    assert "hour 21" in text and "is_rollover" in text
+    assert "n>=" in text and "is_rollover (n=" in text, "thin set named"
+    assert "strictly-positive" in text and "win_rate" in text
+    assert "futures proxy" in text
+    assert "cross-asset context absent" in text
+    assert "ambiguous" in text
+    assert "staleness" not in text, "no staleness line when none was read"
+    stale = {"state": "DEGRADED", "age_seconds": 123456,
+             "why": "newest bar is 34.3 h behind the anchor"}
+    out2 = report.caveats(pops, feat, bank, symbol="GC=F", tf="1h",
+                          staleness_info=stale, n_boot=2000)
+    assert "DEGRADED" in "\n".join(out2)
+    assert "block bootstrap" in "\n".join(out2)
+
+
+def _fake_report(rows, *, verdict="clean", ladders=None):
+    return {"ranked_rows": rows,
+            "judgement": {"placebo": {"verdict": verdict,
+                                      "why": "test verdict"}},
+            "ladders": ladders or {}}
+
+
+def _clear_row(**over):
+    row = {"key": "hour 0", "side": "LONG", "horizon": 12, "primary": True,
+           "n": 600, "mean_net_ticks": 3.0, "hit_rate": 0.55,
+           "ci_block": (0.4, 1.2), "qvalue": 0.01,
+           "clears_bh": True, "clears_floor": True}
+    row.update(over)
+    return [row]
+
+
+def test_decision_do_nothing_when_nothing_clears():
+    rep = _fake_report(_clear_row(clears_bh=False, clears_floor=False))
+    d = report.decision(rep)
+    assert d["LONG"]["recommendation"] == "do nothing"
+    assert "SHORT" in d and d["SHORT"]["recommendation"] == "do nothing"
+
+
+def test_decision_placebo_noise_downgrades_a_clean_grid():
+    rep = _fake_report(_clear_row(), verdict="noise",
+                       ladders={"LONG@12": {"incremental": {"hour 0": 1.0}}})
+    d = report.decision(rep)
+    assert d["LONG"]["recommendation"] == "do nothing"
+    assert "placebo" in d["LONG"]["why"]
+
+
+def test_decision_alerts_when_ci_straddles_zero():
+    rep = _fake_report(_clear_row(ci_block=(-0.1, 0.9)),
+                       ladders={"LONG@12": {"incremental": {"hour 0": 1.0}}})
+    d = report.decision(rep)
+    assert d["LONG"]["recommendation"] == "alerts only"
+
+
+def test_decision_alerts_when_rung2_adds_nothing():
+    rep = _fake_report(_clear_row(),
+                       ladders={"LONG@12": {"incremental": {"hour 0": -0.2}}})
+    d = report.decision(rep)
+    assert d["LONG"]["recommendation"] == "alerts only"
+    assert "rung 2" in d["LONG"]["why"]
+
+
+def test_decision_execution_requires_ci_and_increment():
+    rep = _fake_report(_clear_row(ci_block=(0.4, 1.2)),
+                       ladders={"LONG@12": {"incremental": {"hour 0": 0.8}}})
+    d = report.decision(rep)
+    assert d["LONG"]["recommendation"] == "execution-grade evidence"
+    assert "DEMO" in d["LONG"]["why"], "the §11 gate is named, not implied"
+
+
+def test_write_serialises_nan_to_null_and_trims_fold_arrays():
+    rep = {"provenance": {"symbol": "GC=F"},
+           "sort_key": "test",
+           "ranked_rows": [{"key": "k", "side": "LONG", "horizon": 12,
+                            "n": 5, "mean_net_ticks": float("nan"),
+                            "ci_block": (float("nan"), float("inf")),
+                            "primary": True}],
+           "judgement": {"bh_clear": 0},
+           "ladders": {"LONG@12": {"folds": [[1, 2], [3, 4]],
+                                   "fold_lines": ["fold 0"]}},
+           "caveats": ["one"]}
+    with tempfile.TemporaryDirectory() as td:
+        jp = os.path.join(td, "rep.json")
+        cp = os.path.join(td, "rep.csv")
+        report.write(rep, json_path=jp, csv_path=cp)
+        with open(jp, encoding="utf-8") as fh:
+            text = fh.read()
+        assert "NaN" not in text and "Infinity" not in text
+        loaded = json.loads(text)
+        assert loaded["ranked_rows"][0]["mean_net_ticks"] is None
+        assert "folds" not in loaded["ladders"]["LONG@12"]
+        assert loaded["ladders"]["LONG@12"]["fold_lines"] == ["fold 0"]
+        with open(cp, encoding="utf-8") as fh:
+            lines = fh.read().strip().splitlines()
+        assert lines[0].startswith("key,side,horizon")
+        assert len(lines) == 2
+
+
+def test_build_report_matches_the_golden_file():
+    # One build per run; the fixture was written by the same function, so
+    # cross-process agreement is the determinism proof (and cheaper than a
+    # second 1-minute build in-process).
+    from harness import fixtures
+    rep = report.build_report(fixtures.recorded_window())
+    with open(GOLDEN, encoding="utf-8") as fh:
+        golden = json.load(fh)
+    now = report._jsonable(rep)
+    assert now["judgement"]["m_primary"] == golden["judgement"]["m_primary"]
+    assert now["judgement"]["bh_clear"] == golden["judgement"]["bh_clear"]
+    ranked_now = [(r["key"], r["side"], r["horizon"])
+                  for r in now["ranked_rows"]]
+    ranked_gold = [(r["key"], r["side"], r["horizon"])
+                   for r in golden["ranked_rows"]]
+    assert ranked_now == ranked_gold, "the ranked order is the record"
+    assert now["ranked_rows"][:5] == golden["ranked_rows"][:5], \
+        "the top-5 rows are byte-identical"
+    flags_now = [(r["key"], r["side"], r["horizon"], r["clears_bh"],
+                  r["clears_floor"])
+                 for r in now["ranked_rows"] if r["primary"]]
+    flags_gold = [(r["key"], r["side"], r["horizon"], r["clears_bh"],
+                   "clears_floor" in r and r["clears_floor"])
+                  for r in golden["ranked_rows"] if r["primary"]]
+    assert flags_now == flags_gold, "every clears flag matches the fixture"
+    assert now["caveats"] == golden["caveats"]
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

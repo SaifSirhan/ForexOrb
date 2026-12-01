@@ -146,15 +146,23 @@ def fast_stats(vals, *, horizon=1, lags=None):
     }
 
 
-def summary(vals, *, horizon=1, n_boot=2000, seed=0):
-    """fast_stats plus both confidence intervals and the trade-curve shape."""
+def summary(vals, *, horizon=1, n_boot=2000, seed=0, iid=True):
+    """fast_stats plus both confidence intervals and the trade-curve shape.
+
+    `iid=False` skips the ledger's percentile interval: it is a Python loop
+    and a whole grid of buckets pays seconds per row for an interval nothing
+    in the grid's judgement reads. The block interval and the Newey-West
+    statistics carry the uncertainty story; a single candidate that deserves
+    the full-precision iid interval calls this with `iid=True`.
+    """
     a = _clean(vals)
     out = dict(fast_stats(a, horizon=horizon))
     out.update({
         "total": float(a.sum()),
         "profit_factor": profit_factor(a),
         "max_drawdown": max_drawdown(a),
-        "ci_iid": iid_mean_ci(a.tolist(), n_boot=n_boot, seed=seed),
+        "ci_iid": (iid_mean_ci(a.tolist(), n_boot=n_boot, seed=seed)
+                   if iid else (float("nan"), float("nan"))),
         "ci_block": block_mean_ci(a, block=max(1, horizon),
                                   n_boot=n_boot, seed=seed),
         "n_boot": n_boot,

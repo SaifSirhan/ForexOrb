@@ -57,14 +57,16 @@ def _nan_row():
 
 
 def economics(net, *, atr, horizon, tick_usd, close=None, n_boot=2000,
-              seed=0):
+              seed=0, ci_block_only=False):
     """After-cost expectancy of one slice of labelled bars.
 
     `net` and `atr` are aligned arrays over the population's decision bars
     (already restricted to resolved labels by the caller); `close` is optional
     and only feeds the bps view of the same mean. Uncertainty comes from
     `metrics.summary`: naive and Newey-West side by side, plus the seeded
-    moving-block interval whose block length is the horizon.
+    moving-block interval whose block length is the horizon. `ci_block_only`
+    skips the ledger's percentile interval — a Python loop that costs seconds
+    per row on big buckets and feeds no statistic the grid's judgement reads.
     """
     net = np.asarray(net, dtype=float)
     atr = np.asarray(atr, dtype=float)
@@ -80,7 +82,8 @@ def economics(net, *, atr, horizon, tick_usd, close=None, n_boot=2000,
             out["mean_gross_usd"] = out["mean_net_usd"] + ledger.ROUND_TRIP_USD
         return out
 
-    s = metrics.summary(vals, horizon=int(horizon), n_boot=n_boot, seed=seed)
+    s = metrics.summary(vals, horizon=int(horizon), n_boot=n_boot, seed=seed,
+                        iid=not ci_block_only)
     atr_sel = atr[sel] if atr.size == net.size else atr
     med_atr = float(np.median(atr_sel)) if atr_sel.size else float("nan")
     breakeven = (0.5 + ledger.ROUND_TRIP_USD / (2.0 * med_atr)
@@ -114,13 +117,16 @@ def economics(net, *, atr, horizon, tick_usd, close=None, n_boot=2000,
 
 
 def rows_for(pops, bank, feat, *, sides, horizons, tick_usd, close=None,
-             seed=0):
+             seed=0, n_boot=2000, ci_block_only=False):
     """One dict per (population, side, horizon), sliced from the label bank.
 
     `feat` only has to carry `atr14`; the population masks are over the same
     rows the labels were built from. A population whose bars produced no
     resolved label is reported with `n` 0 rather than dropped — an empty
-    answer is information about the mask, silence is not.
+    answer is information about the mask, silence is not. `ci_block_only`
+    hands the interval job to the numpy block bootstrap: across a 49-population
+    grid the ledger's per-row Python loop is nine minutes for a number no
+    verdict reads.
     """
     atr_all = (feat["atr14"].to_numpy(dtype=float)
                if "atr14" in feat.columns else None)
@@ -149,6 +155,7 @@ def rows_for(pops, bank, feat, *, sides, horizons, tick_usd, close=None,
                 }
                 row.update(economics(net, atr=atr, horizon=horizon,
                                      tick_usd=tick_usd, close=close_sel,
-                                     seed=seed))
+                                     seed=seed, n_boot=n_boot,
+                                     ci_block_only=ci_block_only))
                 rows.append(row)
     return rows
