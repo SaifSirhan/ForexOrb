@@ -341,6 +341,155 @@ def test_populations_on_the_pinned_slice_are_measured():
     assert _pop(pops, "is_rollover")[0].sum() == _pop(pops, "hour 21")[0].sum()
 
 
+# --- economics: population to trade numbers, cost inside the label --------
+
+import ledger  # noqa: E402
+from harness import economics as econ  # noqa: E402
+
+
+def _hand_labels():
+    # 9 resolved trades, arithmetic checkable by hand.
+    # net: +2, +1, +3, -1, -2, -4, +0.5, -0.5, 0  ->  mean 5/9... let the
+    # assertions below carry the exact numbers instead of the comment.
+    net = np.array([2.0, 1.0, 3.0, -1.0, -2.0, -4.0, 0.5, -0.5, 0.0])
+    atr = np.full(9, 13.06)
+    return net, atr
+
+
+def test_mean_gross_minus_mean_net_is_the_round_trip_exactly():
+    net, atr = _hand_labels()
+    row = econ.economics(net, atr=atr, horizon=24, tick_usd=0.10)
+    assert abs(row["mean_gross_usd"] - row["mean_net_usd"]
+               - ledger.ROUND_TRIP_USD) < 1e-12
+    # gross is derived, not stored: carrying both would let the two drift.
+    assert abs(row["mean_gross_usd"] - (float(net.mean())
+               + ledger.ROUND_TRIP_USD)) < 1e-12
+
+
+def test_breakeven_hit_is_the_formula_and_moves_with_atr():
+    net, atr = _hand_labels()
+    row = econ.economics(net, atr=atr, horizon=24, tick_usd=0.10)
+    want = 0.5 + ledger.ROUND_TRIP_USD / (2.0 * float(np.median(atr)))
+    assert abs(row["breakeven_hit"] - want) < 1e-12
+    # Double the ATR: the fixed 0.71 USD cost buys less of the move, so the
+    # breakeven falls toward a coin flip.
+    row2 = econ.economics(net, atr=atr * 2.0, horizon=24, tick_usd=0.10)
+    assert row2["breakeven_hit"] < row["breakeven_hit"]
+    assert abs(row2["breakeven_hit"] - (0.5 + ledger.ROUND_TRIP_USD
+               / (2.0 * float(np.median(atr * 2.0))))) < 1e-12
+
+
+def test_a_net_of_exactly_zero_is_a_miss():
+    # Stage 4's one-definition rule: "went up" is strictly positive.
+    net, atr = _hand_labels()
+    row = econ.economics(net, atr=atr, horizon=24, tick_usd=0.10)
+    assert row["hits"] == 4, row["hits"]        # 2, 1, 3, 0.5
+    assert abs(row["hit_rate"] - 4.0 / 9.0) < 1e-12
+
+
+def test_max_drawdown_on_a_known_sequence():
+    vals = np.array([1.0, 1.0, -3.0, 1.0, 1.0])
+    assert abs(econ.max_drawdown(vals) - 3.0) < 1e-12
+    assert econ.max_drawdown(np.array([])) == 0.0
+
+
+def test_the_block_ci_is_reproducible_and_wider_under_real_overlap():
+    rng = np.random.default_rng(5)
+    n = 600
+    x = np.empty(n)
+    x[0] = 0.0
+    shocks = rng.normal(0.0, 1.0, n)
+    for i in range(1, n):
+        x[i] = 0.9 * x[i - 1] + shocks[i]      # AR(1), phi=0.9
+    a = econ.economics(x, atr=np.full(n, 10.0), horizon=12, tick_usd=0.10,
+                       seed=0)
+    b = econ.economics(x, atr=np.full(n, 10.0), horizon=12, tick_usd=0.10,
+                       seed=0)
+    assert a["ci_block"] == b["ci_block"], "the bootstrap is not seeded"
+    lo_iid, hi_iid = a["ci_iid"]
+    lo_blk, hi_blk = a["ci_block"]
+    assert (hi_blk - lo_blk) > (hi_iid - lo_iid), \
+        "a real overlap should widen the block interval"
+
+
+def test_profit_factor_and_ticks_and_bps_are_the_same_trade():
+    net, atr = _hand_labels()
+    close = np.full(9, 3396.6)
+    row = econ.economics(net, atr=atr, horizon=24, tick_usd=0.10, close=close)
+    assert abs(row["profit_factor"] - (6.5 / 7.5)) < 1e-12   # wins 6.5, losses 7.5
+    assert abs(row["mean_net_ticks"] - row["mean_net_usd"] / 0.10) < 1e-12
+    assert abs(row["mean_net_bps"] - row["mean_net_usd"] / 3396.6 * 1e4) < 1e-9
+
+
+def test_label_bank_is_a_cache_not_a_recompute():
+    calls = []
+
+    def fake_labeller(frame, side, *, k, horizon, symbol=None):
+        calls.append((side, k, horizon))
+        return {"ok": np.ones(len(frame), dtype=bool),
+                "net": np.arange(len(frame), dtype=float),
+                "reason": np.array(["tp"] * len(frame), dtype=object),
+                "ambiguous": np.zeros(len(frame), dtype=bool),
+                "meta": {"side": side, "k": k, "horizon": horizon}}
+
+    frame = pd.DataFrame(index=pd.date_range("2024-05-13 00:00", periods=30,
+                                             freq="h", tz="UTC"))
+    bank = econ.label_bank(frame, sides=("LONG", "SHORT"),
+                           horizons=(12, 24), k=1.0, labeller=fake_labeller)
+    assert set(bank) == {("LONG", 12), ("LONG", 24), ("SHORT", 12),
+                         ("SHORT", 24)}
+    assert len(calls) == 4, calls            # once per (side, horizon)
+
+
+def test_rows_for_slices_the_label_and_never_relabels():
+    calls = []
+
+    def fake_labeller(frame, side, *, k, horizon, symbol=None):
+        calls.append((side, horizon))
+        rng = np.random.default_rng(hash((side, horizon)) % (2**31))
+        ok = rng.random(len(frame)) < 0.8
+        return {"ok": ok,
+                "net": rng.normal(0.0, 1.0, len(frame)),
+                "reason": np.array(["tp"] * len(frame), dtype=object),
+                "ambiguous": np.zeros(len(frame), dtype=bool),
+                "meta": {}}
+
+    feat = _feat(n=200)
+    frame = feat[["hour"]].rename(columns={"hour": "Open"})   # length is all that matters
+    bank = econ.label_bank(frame, sides=("LONG",), horizons=(12,),
+                           k=1.0, labeller=fake_labeller)
+    pops = cand.populations(feat, warmup=10)
+    before = len(calls)
+    rows = econ.rows_for(pops[:3], bank, feat, sides=("LONG",),
+                         horizons=(12,), tick_usd=0.10)
+    assert len(calls) == before, "rows_for relabelled instead of slicing"
+    assert len(rows) == 3
+    key, mask, meta = pops[1]
+    lab = bank[("LONG", 12)]
+    sel = mask & lab["ok"]
+    assert rows[1]["n"] == int(sel.sum())
+    assert rows[1]["key"] == key and rows[1]["side"] == "LONG" \
+        and rows[1]["horizon"] == 12
+    assert rows[1]["family"] == meta["family"]
+
+
+def test_the_always_long_answer_is_reconciled_on_the_pinned_slice():
+    # The acceptance anchor from the Stage 6 plan's measured ground truth:
+    # an unconditional long at k=1, horizon=24 loses after the spread, and
+    # these three numbers are what that loss looks like on the recorded
+    # window. If economics() disagrees, economics() is wrong - not the record.
+    from harness import fixtures
+    lab = econ.label_bank(fixtures.recorded_window(), sides=("LONG",),
+                          horizons=(24,), k=1.0)[("LONG", 24)]
+    ok = lab["ok"]
+    assert int(ok.sum()) == 13_697, int(ok.sum())
+    row = econ.economics(lab["net"][ok], atr=np.full(int(ok.sum()), 13.06),
+                         horizon=24, tick_usd=0.10)
+    assert abs(row["mean_net_usd"] - (-1.477)) < 0.002, row["mean_net_usd"]
+    assert abs(row["hit_rate"] - 0.4733) < 0.0005, row["hit_rate"]
+    assert abs(row["profit_factor"] - 0.826) < 0.0005, row["profit_factor"]
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
