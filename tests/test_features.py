@@ -23,6 +23,7 @@ if _ROOT not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from features import base  # noqa: E402
+from features import timing  # noqa: E402
 
 
 def _frame(n=40, *, tz="UTC", columns=("Open", "High", "Low", "Close")):
@@ -131,6 +132,66 @@ def test_only_selects_exactly_the_named_features():
     finally:
         base.unregister("probe_counted")
         base.unregister("probe_skipped")
+
+
+# ---------------------------------------------------------------- Task 2
+
+
+def _day_frame():
+    """24 bars, 2024-05-16 (Thursday) 00:00 .. 23:00 UTC."""
+    return _frame(24)
+
+
+def test_timing_windows_follow_the_config_boundaries():
+    frame = _day_frame()
+    out = base.build(frame, only=["is_asian_window", "is_london_window"])
+    asian = out["is_asian_window"].tolist()
+    london = out["is_london_window"].tolist()
+    # config.py:209 - 00:00 through 04:00 are Asian; 05:00 is not.
+    assert asian == [True] * 5 + [False] * 19, asian
+    # [LONDON_OPEN_HOUR, SESSION_END_HOUR) = [5, 21); the 21:00 bar belongs to
+    # the next day's Asian range, so the London window ends at 20:00.
+    assert london == [False] * 5 + [True] * 16 + [False] * 3, london
+    assert sum(asian) + sum(london) == 21, "00-04 and 05-20 tile the day"
+
+
+def test_rollover_covers_the_2100_bar_only():
+    frame = _day_frame()
+    out = base.build(frame, only=["is_rollover", "hour"])
+    flags = out.loc[out["is_rollover"], "hour"].tolist()
+    assert flags == [21], flags
+
+
+def test_hours_into_london_never_wraps():
+    frame = _day_frame()
+    col = base.build(frame, only=["hours_into_london"])["hours_into_london"]
+    assert col.iloc[3] == -2.0, col.iloc[3]      # 03:00 is two hours to go
+    assert col.iloc[5] == 0.0                     # the open itself
+    assert col.iloc[20] == 15.0                   # last London bar
+    # 21:00-23:00 are not "21 hours into London". Reporting a wrapped number here
+    # is how a session feature quietly becomes a time-of-day tautology.
+    assert np.isnan(col.iloc[21]), col.iloc[21]
+    assert np.isnan(col.iloc[23]), col.iloc[23]
+
+
+def test_timing_features_ignore_prices_entirely():
+    frame = _day_frame()
+    named = base.names("timing")
+    live = base.build(frame, only=named)
+    blind = frame.copy()
+    for col in ("Open", "High", "Low", "Close"):
+        blind[col] = np.nan
+    assert base.build(blind, only=named).equals(live), (
+        "a timing feature read a price column")
+
+
+def test_timing_family_declares_zero_lookback():
+    # The claim this protects: calendar features cannot leak, so they must not
+    # inflate the embargo harness.splits buys. A stray lookback here would make
+    # every fold purge bars it did not need to.
+    for name in base.names("timing"):
+        assert base.REGISTRY[name].lookback == 0, (name, base.REGISTRY[name].lookback)
+    assert base.max_lookback(base.names("timing")) == 0
 
 
 def main():
