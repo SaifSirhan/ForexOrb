@@ -87,6 +87,145 @@ def test_entry_and_exit_prices_are_the_live_fills():
                - (3990.0 + ledger.HALF_SPREAD)) < 1e-12
 
 
+def _arrays(n=60, **kw):
+    return _flat(n, **kw)
+
+
+def test_flat_market_is_a_loss_because_costs_are_inside_the_label():
+    """The single most important property in this file. Nothing moved, so the
+    trade returns exactly the round trip to the spread and slippage. A label
+    that reads this as a scratch (-0 rather than -1) is what made the old
+    system look better than it was."""
+    o, h, l, c = _arrays()
+    res = tb.label_at(o, h, l, c, 20, "LONG")
+    assert res["ok"] is True
+    assert res["reason"] == "time"
+    assert res["label"] == -1
+    assert abs(res["net"] + ledger.ROUND_TRIP_USD) < 1e-9
+    assert res["exit_i"] == 20 + tb.HORIZON_DEFAULT
+    assert res["bars_held"] == tb.HORIZON_DEFAULT - 1
+
+
+def test_entry_is_the_next_bar_open():
+    """Bar i is the decision; the fill is bar i+1's open. Anchoring barriers
+    at the open rather than the close of the signal bar is the difference
+    between a trade you could have taken and a chart you admire."""
+    o, h, l, c = _arrays()
+    o = o.copy()
+    o[21] = 4100.0
+    res = tb.label_at(o, h, l, c, 20, "LONG")
+    assert abs(res["entry_px"] - (4100.0 + ledger.HALF_SPREAD + ledger.SLIPPAGE)) < 1e-9
+    assert res["entry_i"] == 21
+
+
+def test_target_hit_first_is_a_win():
+    o, h, l, c = _arrays()
+    h = h.copy()
+    h[22] = 4050.0                      # clears tp = 4010.43
+    res = tb.label_at(o, h, l, c, 20, "LONG")
+    assert res["reason"] == "tp"
+    assert res["label"] == 1
+    assert res["exit_i"] == 22
+    assert abs(res["net"] - (tb.K_DEFAULT * 10.0 - ledger.HALF_SPREAD)) < 1e-9
+
+
+def test_stop_hit_first_is_a_loss():
+    o, h, l, c = _arrays()
+    l = l.copy()
+    l[23] = 3950.0                      # clears sl = 3990.43
+    res = tb.label_at(o, h, l, c, 20, "LONG")
+    assert res["reason"] == "sl"
+    assert res["label"] == -1
+    assert res["exit_i"] == 23
+    assert abs(res["net"] + (tb.STOP_MULT * 10.0 + ledger.HALF_SPREAD)) < 1e-9
+
+
+def test_one_bar_touching_both_levels_is_scored_as_the_stop():
+    """Order inside a bar is unobservable. Assuming the good fill would
+    inflate every label in exactly the direction a researcher wants, so the
+    pessimistic branch is the default and the count stays visible."""
+    o, h, l, c = _arrays()
+    h = h.copy(); l = l.copy()
+    h[22] = 4050.0
+    l[22] = 3950.0
+    res = tb.label_at(o, h, l, c, 20, "LONG")
+    assert res["reason"] == "sl"
+    assert res["ambiguous"] is True
+    assert res["label"] == -1
+    assert abs(res["net"] + (tb.STOP_MULT * 10.0 + ledger.HALF_SPREAD)) < 1e-9
+
+
+def test_short_mirrors_the_barriers():
+    o, h, l, c = _arrays()
+    res = tb.label_at(o, h, l, c, 20, "SHORT")
+    assert abs(res["entry_px"] - (4000.0 - ledger.HALF_SPREAD - ledger.SLIPPAGE)) < 1e-9
+    assert res["reason"] == "time"
+    assert abs(res["net"] + ledger.ROUND_TRIP_USD) < 1e-9
+
+    l = l.copy()
+    l[22] = 3950.0                      # clears the short target 3990.43 - 10
+    res = tb.label_at(o, h, l, c, 20, "SHORT")
+    assert res["reason"] == "tp"
+    assert res["label"] == 1
+
+
+def test_touch_of_a_target_too_small_to_cover_costs_is_not_a_win():
+    """label is the sign of NET, so a target inside the spread is a loss."""
+    o, h, l, c = _arrays()
+    h = h.copy()
+    h[22] = 4005.0                      # k=0.02 -> tp = 4000.63, touched
+    res = tb.label_at(o, h, l, c, 20, "LONG", k=0.02)
+    assert res["reason"] == "tp"
+    assert res["label"] == -1
+    assert res["net"] < 0
+
+
+def test_exactly_break_even_is_neither_a_win_nor_a_loss():
+    """The sign rule has three branches, and the zero one matters: a trade
+    that returns precisely the costs is not evidence of anything."""
+    res = tb._finish(i=0, side="LONG", entry_i=1, entry_px=0.0, o=[0.0, 0.0],
+                     exit_i=2, raw=ledger.ROUND_TRIP_USD, reason="tp",
+                     ambiguous=False, atr=1.0)
+    assert res["label"] == 0
+    assert res["net"] == 0.0
+
+
+def test_no_label_inside_the_atr_warmup():
+    o, h, l, c = _arrays()
+    res = tb.label_at(o, h, l, c, ledger.ATR_PERIOD - 1, "LONG")
+    assert res["ok"] is False
+    assert res["reason"] == "no_atr"
+
+
+def test_no_label_when_the_horizon_runs_past_the_data():
+    """A candidate whose outcome is not yet knowable must not be labelled
+    neutral. Stage 4's walk-forward splits depend on `ok=False` being the only
+    honest answer for a trailing window."""
+    o, h, l, c = _arrays(n=30)
+    res = tb.label_at(o, h, l, c, 20, "LONG", horizon=24)
+    assert res["ok"] is False
+    assert res["reason"] == "short"
+
+
+def test_net_is_always_gross_minus_the_round_trip():
+    for side in ("LONG", "SHORT"):
+        for k in (0.02, 1.0, 2.5):
+            o, h, l, c = _arrays()
+            res = tb.label_at(o, h, l, c, 20, side, k=k)
+            assert res["ok"] is True
+            assert abs(res["net"] - (res["gross"] - ledger.ROUND_TRIP_USD)) < 1e-9, (side, k)
+
+
+def test_unknown_side_raises():
+    """A typo read as SHORT would flip every label in the file."""
+    o, h, l, c = _arrays()
+    try:
+        tb.label_at(o, h, l, c, 20, "BUY")
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError for an unrecognised side")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

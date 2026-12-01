@@ -386,14 +386,24 @@ def test_short_mirrors_the_barriers():
 
 
 def test_touch_of_a_target_too_small_to_cover_costs_is_not_a_win():
-    """label is the sign of NET, so a target inside the spread is a zero."""
+    """label is the sign of NET, so a target inside the spread is a loss."""
     o, h, l, c = _arrays()
     h = h.copy()
     h[22] = 4005.0                      # k=0.02 -> tp = 4000.63, touched
     res = tb.label_at(o, h, l, c, 20, "LONG", k=0.02)
     assert res["reason"] == "tp"
-    assert res["label"] == 0
+    assert res["label"] == -1
     assert res["net"] < 0
+
+
+def test_exactly_break_even_is_neither_a_win_nor_a_loss():
+    """The sign rule has three branches, and the zero one matters: a trade
+    that returns precisely the costs is not evidence of anything."""
+    res = tb._finish(i=0, side="LONG", entry_i=1, entry_px=0.0, o=[0.0, 0.0],
+                     exit_i=2, raw=ledger.ROUND_TRIP_USD, reason="tp",
+                     ambiguous=False, atr=1.0)
+    assert res["label"] == 0
+    assert res["net"] == 0.0
 
 
 def test_no_label_inside_the_atr_warmup():
@@ -435,7 +445,7 @@ def test_unknown_side_raises():
 - [ ] **Step 2: Run the tests to verify they fail**
 
 Run: `python tests/test_labels.py`
-Expected: every new test fails with `AttributeError: module 'labels.triple_barrier' has no attribute 'label_at'`; the 5 Task-1 tests still pass (`5/16 passed`).
+Expected: every new test fails with `AttributeError: module 'labels.triple_barrier' has no attribute 'label_at'`; the 5 Task-1 tests still pass (`5/17 passed`).
 
 - [ ] **Step 3: Write `label_at` and `_finish`**
 
@@ -536,7 +546,7 @@ def label_at(o, h, l, c, i, side, *, k=K_DEFAULT, horizon=HORIZON_DEFAULT):
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `python tests/test_labels.py`
-Expected: `16/16 passed`
+Expected: `17/17 passed`
 
 - [ ] **Step 5: Commit**
 
@@ -661,7 +671,7 @@ def test_summarize_accounts_for_every_bar():
 - [ ] **Step 2: Run the tests to verify they fail**
 
 Run: `python tests/test_labels.py`
-Expected: 6 new failures with `AttributeError: ... no attribute 'label_frame'` (`16/22 passed`).
+Expected: 6 new failures with `AttributeError: ... no attribute 'label_frame'` (`17/23 passed`).
 
 - [ ] **Step 3: Write `label_frame` and `summarize`**
 
@@ -755,7 +765,7 @@ def summarize(lab):
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `python tests/test_labels.py`
-Expected: `22/22 passed`
+Expected: `23/23 passed`
 
 - [ ] **Step 5: Commit**
 
@@ -847,7 +857,7 @@ def test_forward_returns_reproduce_the_existing_base_rate():
 - [ ] **Step 2: Run the tests to verify they fail**
 
 Run: `python tests/test_labels.py`
-Expected: 5 new failures with `AttributeError: ... 'forward_returns'` (`22/27 passed`).
+Expected: 5 new failures with `AttributeError: ... 'forward_returns'` (`23/28 passed`).
 
 - [ ] **Step 3: Write `forward_returns`**
 
@@ -891,7 +901,7 @@ def forward_returns(closes, horizons=(1, 4, 12, 24)):
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `python tests/test_labels.py`
-Expected: `27/27 passed`
+Expected: `28/28 passed`
 
 Run: `python tests/test_units.py`
 Expected: unchanged, all green (this task asserts an equivalence with `backtest.base_rates` but changes no production code there).
@@ -1089,7 +1099,7 @@ python tests/test_schedule.py
 python tests/test_bars_symbol.py
 ```
 
-Expected: `test_labels` at 28/28 (or 27 passed + 1 printed skip), every other suite at its previous count and green. `test_rag.py` is not part of this stage's gate — read [tests/README.md](../../tests/README.md) before interpreting a red run there.
+Expected: `test_labels` at 29/29 (or 28 passed + 1 printed skip), every other suite at its previous count and green. `test_rag.py` is not part of this stage's gate — read [tests/README.md](../../tests/README.md) before interpreting a red run there.
 
 - [ ] **Step 7: Commit**
 
@@ -1120,7 +1130,7 @@ geometry discriminates>."
 
 | Check | Command | Expected |
 | --- | --- | --- |
-| Label arithmetic | `python tests/test_labels.py` | `28/28 passed` (or 27 + 1 `[skip]`) |
+| Label arithmetic | `python tests/test_labels.py` | `29/29 passed` (or 28 + 1 `[skip]`) |
 | Costs are inside the label | `test_flat_market_is_a_loss_because_costs_are_inside_the_label` | net = `-0.71` USD, label `-1` |
 | No lookahead in ATR | `test_atr_reads_no_bar_after_i` | appending a violent bar leaves the earlier ATR unchanged |
 | One fill model | `grep -rn "HALF_SPREAD\|SLIPPAGE\|0.71" labels/` | no matches outside `ledger.` prefixed names |
