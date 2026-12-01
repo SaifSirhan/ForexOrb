@@ -25,6 +25,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from dotenv import load_dotenv
 
 import config
+from marketdata import schedule
 
 log = logging.getLogger("forex_alert")
 
@@ -265,28 +266,6 @@ def format_alert(pair: str, direction: str, high: float, low: float,
 
 
 # --------------------------------------------------------------------------
-# markets
-# --------------------------------------------------------------------------
-
-def all_markets_closed(now: datetime) -> bool:
-    """True when the market is closed and no new candle exists.
-
-    Schedule: Sunday 21:00 UTC -> Friday 21:00 UTC. Also treats the daily
-    21:00-22:00 UTC rollover as closed.
-    """
-    weekday = now.weekday()  # Mon=0 .. Sun=6
-    if weekday == 5:
-        return True
-    if weekday == 6 and now.hour < 21:
-        return True
-    if weekday == 4 and now.hour >= 21:
-        return True
-    if now.hour == 21:
-        return True
-    return False
-
-
-# --------------------------------------------------------------------------
 # main check
 # --------------------------------------------------------------------------
 
@@ -356,7 +335,7 @@ def check_pair(pair: str, token: str, chat_id: str, state: dict,
 
 def run_check() -> None:
     now = datetime.now(timezone.utc)
-    if all_markets_closed(now):
+    if not schedule.is_market_open(now):
         log.info("market closed at %s UTC - nothing to check",
                  now.strftime("%Y-%m-%d %H:%M:%S"))
         return
