@@ -14,6 +14,11 @@ yfinance (GC=F futures) is the fallback and a *different* instrument: spot
 XAUUSD and GC=F differ by a basis of roughly $5-15 and their bars do not
 align. Do not mix them inside one strategy comparison.
 
+Peers are fetched from yfinance directly under their own tickers; only spot
+gold is remapped, because yfinance has no reliable XAUUSD=X series. The
+registry in config.py owns that mapping, so this module no longer hardcodes
+GC=F.
+
   frames = fetch("XAUUSD", "15m", 500)
 """
 
@@ -154,8 +159,17 @@ def _fetch_mt5(symbol, tf, n):
 
 
 def _fetch_yfinance(symbol, tf, n, period=None):
-    """Fetch from yfinance. GC=F is the only symbol yfinance serves well."""
+    """Fetch `symbol` from yfinance, resolved through the registry.
+
+    Returns (frame, ticker_that_supplied_it). Raises UnknownInstrument for a
+    name the registry does not know, rather than fetching something else.
+    """
     interval, default_period = config.yf_args(tf)
+    # Resolve through the registry rather than hardcoding one ticker. Asking
+    # for a peer used to silently fetch the target instrument and file the
+    # rows under the peer's name, which is worse than failing: the archive
+    # looked healthy and every cross-asset feature would have been garbage.
+    # A spot XAUUSD request resolves to GC=F and is stored under GC=F.
     yf_symbol = config.yf_symbol(symbol)
 
     df = yf.Ticker(yf_symbol).history(period=period or default_period,
