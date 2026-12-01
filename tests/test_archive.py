@@ -1,0 +1,223 @@
+"""Archive growth and gap accounting (Stage 2).
+
+No network and no shared database: sync() takes an injected fetcher and an
+injected connection, so a run on a machine with a live feed and a run in CI
+exercise the same code.
+"""
+
+import os
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pandas as pd  # noqa: E402
+
+import config  # noqa: E402
+import store  # noqa: E402
+from marketdata import archive  # noqa: E402
+
+
+def _frame(start, n, minutes=60, base=4000.0):
+    """A contract-valid frame: UTC index, OHLC, no NaN closes."""
+    idx = pd.date_range(start, periods=n, freq=f"{minutes}min", tz="UTC")
+    px = [base + i for i in range(n)]
+    return pd.DataFrame(
+        {"Open": px, "High": [p + 0.5 for p in px],
+         "Low": [p - 0.5 for p in px], "Close": px,
+         "Volume": [1.0] * n}, index=idx)
+
+
+def _db():
+    """A throwaway DB with the real schema applied."""
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    return store.connect(path), path
+
+
+def _cleanup(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+NOW = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+
+# -- period planning -------------------------------------------------------
+
+def test_cold_start_asks_for_the_deepest_window():
+    """The first run must take everything the provider allows, because that
+    history is unreachable later: a 60-day cap does not grow backwards."""
+    assert archive.request_period("15m", None, NOW) == "60d"
+    assert archive.request_period("1h", None, NOW) == "730d"
+
+
+def test_warm_start_asks_only_for_the_gap():
+    last = int((NOW - timedelta(days=3)).timestamp())
+    got = archive.request_period("1h", last, NOW)
+    assert got.endswith("d")
+    assert int(got[:-1]) <= 10, got       # gap + buffer, not 730
+
+
+def test_period_never_exceeds_the_provider_cap():
+    last = int((NOW - timedelta(days=900)).timestamp())
+    assert archive.request_period("15m", last, NOW) == "60d"
+
+
+def test_daily_uses_max():
+    assert archive.request_period("1D", None, NOW) == "max"
+
+
+# -- sync ------------------------------------------------------------------
+
+def test_sync_writes_rows_under_the_requested_key():
+    conn, path = _db()
+    try:
+        got = archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                           fetch=lambda **kw: _frame("2026-11-30 00:00", 24))
+        assert got["error"] is None, got
+        assert got["added"] == 24, got
+        assert got["n_after"] == 24
+        assert got["last_ts"] is not None
+        span = store.bar_span(conn, "GC=F", "1h")
+        assert span["n"] == 24
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_is_idempotent():
+    """Re-running over an overlapping window must not duplicate or grow."""
+    conn, path = _db()
+    try:
+        first = archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                             fetch=lambda **kw: _frame("2026-11-30 00:00", 24))
+        second = archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                              fetch=lambda **kw: _frame("2026-11-30 00:00", 24))
+        assert first["added"] == 24
+        assert second["added"] == 0, second
+        assert second["n_after"] == 24
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_appends_only_new_bars():
+    conn, path = _db()
+    try:
+        archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                     fetch=lambda **kw: _frame("2026-11-30 00:00", 24))
+        # Same tail plus 6 new bars.
+        got = archive.sync("GC=F", "1h", conn=conn, now=NOW,
+                           fetch=lambda **kw: _frame("2026-11-30 00:00", 30))
+        assert got["added"] == 6, got
+        assert got["n_after"] == 30
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_reports_unrecoverable_loss():
+    """A gap wider than the provider's cap is permanently gone. Saying so is
+    the difference between a hole and a mystery."""
+    conn, path = _db()
+    try:
+        old = NOW - timedelta(days=400)
+        archive.sync("GC=F", "15m", conn=conn, now=old,
+                     fetch=lambda **kw: _frame(str(old.date()) + " 00:00", 4,
+                                               minutes=15))
+        # Rows exist, but the newest one is 400 days behind the cap's reach.
+        got = archive.sync("GC=F", "15m", conn=conn, now=NOW,
+                           fetch=lambda **kw: _frame("2026-11-30 00:00", 4,
+                                                     minutes=15))
+        assert got["gap_days"] > 380, got
+        assert got["lost_days"] > 300, got
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_swallows_fetch_failure():
+    """The archive runs unattended. A provider outage is a reported skip, not
+    a traceback in a scheduled task."""
+    conn, path = _db()
+
+    def _boom(**kw):
+        raise RuntimeError("yfinance is down")
+
+    try:
+        got = archive.sync("GC=F", "1h", conn=conn, now=NOW, fetch=_boom)
+        assert got["added"] == 0
+        assert "yfinance is down" in got["error"], got
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_rejects_an_unregistered_instrument():
+    conn, path = _db()
+    try:
+        got = archive.sync("BTCUSD", "1h", conn=conn, now=NOW,
+                           fetch=lambda **kw: _frame("2026-11-30", 3))
+        assert got["skipped"] == "unregistered instrument", got
+        assert got["added"] == 0
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+# -- peers ---------------------------------------------------------------
+
+def test_sync_all_covers_targets_and_peers():
+    """Peer history is as time-gated as the target's and costs nothing to
+    start now, so the archive walks the whole registry."""
+    conn, path = _db()
+    seen = []
+
+    def _spy(**kw):
+        seen.append((kw["symbol"], kw["tf"]))
+        return _frame("2026-11-30 00:00", 3)
+
+    try:
+        rows = archive.sync_all(tfs=["1h"], conn=conn, now=NOW, fetch=_spy)
+        want = {(s, "1h") for s in config.TARGETS + config.PEERS}
+        assert want <= set(seen), want - set(seen)
+        assert len(rows) == len(seen)
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def main():
+    tests = [(n, f) for n, f in sorted(globals().items())
+             if n.startswith("test_") and callable(f)]
+    passed = 0
+    failed = []
+    for name, fn in tests:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed.append((name, exc))
+            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}", flush=True)
+        else:
+            passed += 1
+            print(f"[PASS] {name}", flush=True)
+
+    print(f"\n{passed}/{len(tests)} passed", flush=True)
+    if failed:
+        print("failures:", flush=True)
+        for name, exc in failed:
+            print(f"  - {name}: {exc}", flush=True)
+    sys.stdout.flush()
+    os._exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

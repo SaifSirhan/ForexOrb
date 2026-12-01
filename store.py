@@ -243,6 +243,23 @@ def bar_count(conn, symbol, tf):
     return int(row["n"])
 
 
+def bar_span(conn, symbol, tf):
+    """Row count and time extent of one (symbol, timeframe) series.
+
+    Returns ints as epoch seconds, UTC, or None when the series is empty. The
+    archive reads last_ts to decide what is missing, so an empty series and a
+    failed query must not look alike: this raises rather than returning
+    None-for-both.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+        "FROM bars WHERE symbol = ? AND tf = ?",
+        (symbol, tf),
+    ).fetchone()
+    return {"n": int(row["n"]), "first_ts": row["first_ts"],
+            "last_ts": row["last_ts"]}
+
+
 def upsert_news(conn, rows):
     """Insert or refresh `rows` (iterable of (ts, event, importance,
     actual, forecast, source_url)).
