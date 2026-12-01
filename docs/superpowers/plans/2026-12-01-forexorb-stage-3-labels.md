@@ -642,7 +642,7 @@ def test_elapsed_hours_follow_the_clock_not_the_bar_count():
     assert lab["exit_i"][14] == 16
     assert lab["bars_held"][14] == 1
     assert abs(lab["elapsed_h"][14] - 81.0) < 1e-9
-    assert abs(lab["elapsed_h"][13] - 1.0) < 1e-9    # an ordinary hourly hold
+    assert abs(lab["elapsed_h"][15] - 1.0) < 1e-9    # an ordinary hourly hold
 
 
 def test_meta_stamps_the_provenance():

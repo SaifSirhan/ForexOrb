@@ -226,6 +226,98 @@ def test_unknown_side_raises():
     raise AssertionError("expected ValueError for an unrecognised side")
 
 
+def _frame(rows, start="2026-01-05 00:00", minutes=60):
+    """A contract-valid frame from (o, h, l, c) tuples. `rows` may be
+    shorter than the label horizon, which is how the tail tests work."""
+    idx = pd.date_range(start, periods=len(rows), freq=f"{minutes}min",
+                        tz="UTC")
+    return pd.DataFrame({"Open": [r[0] for r in rows],
+                         "High": [r[1] for r in rows],
+                         "Low": [r[2] for r in rows],
+                         "Close": [r[3] for r in rows]}, index=idx)
+
+
+def _flat_rows(n, level=4000.0, rng=10.0):
+    return [(level, level + rng / 2, level - rng / 2, level) for _ in range(n)]
+
+
+def test_label_frame_arrays_match_the_input_length():
+    lab = tb.label_frame(_frame(_flat_rows(50)), "LONG")
+    for key in ("ok", "label", "net", "reason", "exit_i", "bars_held",
+                "elapsed_h"):
+        assert len(lab[key]) == 50, key
+
+
+def test_label_frame_marks_the_unusable_bars_by_reason():
+    """Warmup bars and the trailing horizon are both unusable, for different
+    reasons, and neither is allowed to look like a neutral time exit."""
+    frame = _frame(_flat_rows(40))
+    lab = tb.label_frame(frame, "LONG", horizon=10)
+    assert not lab["ok"][:ledger.ATR_PERIOD].any()
+    assert set(lab["reason"][:ledger.ATR_PERIOD]) == {tb.REASON_NO_ATR}
+    assert not lab["ok"][-10:].any()
+    assert set(lab["reason"][-10:]) == {tb.REASON_SHORT}
+    assert lab["ok"][ledger.ATR_PERIOD:-10].all()
+
+
+def test_label_frame_matches_label_at():
+    frame = _frame(_flat_rows(45))
+    o, h, l, c = patterns.as_arrays(frame)
+    lab = tb.label_frame(frame, "SHORT", k=1.5, horizon=12)
+    for i in (ledger.ATR_PERIOD, 25, len(frame) - 13):
+        res = tb.label_at(o, h, l, c, i, "SHORT", k=1.5, horizon=12)
+        assert lab["label"][i] == res["label"], i
+        assert lab["reason"][i] == res["reason"], i
+        assert abs(lab["net"][i] - res["net"]) < 1e-12, i
+
+
+def test_elapsed_hours_follow_the_clock_not_the_bar_count():
+    """Gold does not trade on weekends. A label that holds one bar after the
+    fill can sit open for days, and Stage 7's report has to be able to say so.
+    This test exists because bar-count arithmetic is silent about it.
+
+    Rows 0-15 are hourly from Mon 2026-01-05 00:00 to 15:00; rows 16-17 jump
+    to Fri 2026-01-09 00:00 and 01:00. The signal at bar 14 fills at 15:00 and
+    closes at the next-but-one row, so one bar held is 81 hours elapsed."""
+    rows = _flat_rows(18)
+    idx = pd.date_range("2026-01-05 00:00", periods=16, freq="h", tz="UTC")
+    idx = idx.append(pd.DatetimeIndex(
+        ["2026-01-09 00:00", "2026-01-09 01:00"], tz="UTC"))
+    frame = pd.DataFrame({"Open": [r[0] for r in rows],
+                          "High": [r[1] for r in rows],
+                          "Low": [r[2] for r in rows],
+                          "Close": [r[3] for r in rows]}, index=idx)
+    lab = tb.label_frame(frame, "LONG", horizon=2)
+    assert bool(lab["ok"][14]) is True
+    assert lab["exit_i"][14] == 16
+    assert lab["bars_held"][14] == 1
+    assert abs(lab["elapsed_h"][14] - 81.0) < 1e-9
+    assert abs(lab["elapsed_h"][15] - 1.0) < 1e-9    # an ordinary hourly hold
+
+
+def test_meta_stamps_the_provenance():
+    lab = tb.label_frame(_frame(_flat_rows(40)), "LONG", symbol="GC=F")
+    assert lab["meta"]["cost_version"] == ledger.cost_model_version()
+    assert lab["meta"]["symbol"] == "GC=F"
+    assert lab["meta"]["k"] == tb.K_DEFAULT
+    assert lab["meta"]["horizon"] == tb.HORIZON_DEFAULT
+
+
+def test_summarize_accounts_for_every_bar():
+    lab = tb.label_frame(_frame(_flat_rows(60)), "LONG")
+    s = tb.summarize(lab)
+    assert s["n_bars"] == 60
+    assert s["n_usable"] + s["n_unusable"] == 60
+    assert sum(v["n"] for v in s["by_reason"].values()) == s["n_usable"]
+    assert s["unusable_by"][tb.REASON_NO_ATR] == ledger.ATR_PERIOD
+    assert s["unusable_by"][tb.REASON_SHORT] == tb.HORIZON_DEFAULT
+    # A flat series never leaves the range, so every resolved label is a
+    # time-barrier loss of exactly the round trip.
+    assert s["by_reason"]["time"]["n"] == s["n_usable"]
+    assert abs(s["by_reason"]["time"]["mean_net"] + ledger.ROUND_TRIP_USD) < 1e-9
+    assert s["ambiguous"] == 0
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

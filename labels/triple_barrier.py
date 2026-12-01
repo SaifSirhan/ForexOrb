@@ -138,3 +138,87 @@ def label_at(o, h, l, c, i, side, *, k=K_DEFAULT, horizon=HORIZON_DEFAULT):
     return _finish(i=i, side=side, entry_i=entry_i, entry_px=entry_px, o=o,
                    exit_i=i + horizon, raw=float(c[i + horizon]),
                    reason=REASON_TIME, ambiguous=False, atr=atr)
+
+
+def label_frame(frame, side, *, k=K_DEFAULT, horizon=HORIZON_DEFAULT,
+                symbol=None):
+    """Label every bar in `frame` for one side, as arrays aligned to the rows.
+
+    The arrays keep their length even where a label cannot be resolved, and
+    `ok` says so per bar. A harness that filters on `ok` and a harness that
+    does not produce different backtests, so the mask has to be returned
+    rather than implied by shortening the output.
+
+    `elapsed_h` is wall-clock hours between fill and exit, which is where the
+    weekend hides: the barrier arithmetic is in bars, the cost of carrying a
+    position across a closure is not.
+    """
+    o, h, l, c = patterns.as_arrays(frame)
+    n = len(o)
+    stamps = frame.index
+    out = {
+        "ok": np.zeros(n, dtype=bool),
+        "label": np.zeros(n, dtype=int),
+        "net": np.full(n, np.nan, dtype=float),
+        "reason": np.array([""] * n, dtype=object),
+        "exit_i": np.full(n, -1, dtype=int),
+        "bars_held": np.full(n, -1, dtype=int),
+        "elapsed_h": np.full(n, np.nan, dtype=float),
+        "ambiguous": np.zeros(n, dtype=bool),
+    }
+    for i in range(n):
+        res = label_at(o, h, l, c, i, side, k=k, horizon=horizon)
+        out["reason"][i] = res["reason"]
+        if not res["ok"]:
+            continue
+        out["ok"][i] = True
+        out["label"][i] = res["label"]
+        out["net"][i] = res["net"]
+        out["exit_i"][i] = res["exit_i"]
+        out["bars_held"][i] = res["bars_held"]
+        out["ambiguous"][i] = res["ambiguous"]
+        out["elapsed_h"][i] = (
+            (stamps[res["exit_i"]] - stamps[res["entry_i"]]).total_seconds()
+            / 3600.0)
+    out["meta"] = {
+        "side": side, "k": k, "horizon": horizon, "symbol": symbol,
+        "cost_version": ledger.cost_model_version(), "n": n,
+    }
+    return out
+
+
+def summarize(lab):
+    """Class distribution and mean net per reason — the sanity check.
+
+    This is not a performance claim. It answers "did the barrier parameters
+    produce a degenerate answer key": a table that is 100% time exits says k
+    is too wide for this volatility, and a `ambiguous` count near the tp count
+    says the bars cannot resolve the question being asked.
+    """
+    ok = lab["ok"]
+    reason = lab["reason"]
+    by_reason = {}
+    for name in REASONS_RESOLVED:
+        mask = ok & (reason == name)
+        count = int(mask.sum())
+        by_reason[name] = {
+            "n": count,
+            "wins": int((mask & (lab["label"] > 0)).sum()),
+            "losses": int((mask & (lab["label"] < 0)).sum()),
+            "zeros": int((mask & (lab["label"] == 0)).sum()),
+            "mean_net": (float(np.mean(lab["net"][mask])) if count else None),
+        }
+    usable = int(ok.sum())
+    elapsed = lab["elapsed_h"][ok]
+    return {
+        "n_bars": int(len(ok)),
+        "n_usable": usable,
+        "n_unusable": int(len(ok)) - usable,
+        "unusable_by": {name: int(((~ok) & (reason == name)).sum())
+                        for name in REASONS_UNRESOLVED},
+        "ambiguous": int(lab["ambiguous"].sum()),
+        "p95_elapsed_h": (float(np.percentile(elapsed, 95))
+                          if usable else None),
+        "max_elapsed_h": (float(np.max(elapsed)) if usable else None),
+        "by_reason": by_reason,
+    }
