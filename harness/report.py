@@ -15,7 +15,116 @@ instead of on preference.
 
 import numpy as np
 
-from harness import correction, placebo
+from harness import candidates, correction, placebo, splits
+import features.base
+
+
+def _pool_mean(chunks):
+    """Mean of pooled per-fold test-block values; NaN when nothing pooled."""
+    if not chunks:
+        return float("nan")
+    pooled = np.concatenate(chunks)
+    return float(pooled.mean()) if pooled.size else float("nan")
+
+
+def ladder(bank, pops, *, side, horizon, folds=5, min_train=2000,
+           embargo=None):
+    """The §9 rung 0-2 yardstick on purged walk-forward folds.
+
+    Every population's honest comparison is not "did it make money" but "did
+    it beat what the pipeline already knows without it": rung 0 does nothing,
+    rung 1 trades the training-majority direction of this side, rung 2 picks
+    the best-scoring ladder-eligible population *on the training prefix only*
+    and carries it into the test block. `incremental` is rung 2's OOS mean
+    minus rung 1's — the number a Stage 7 candidate must clear.
+
+    Only `candidates.ladder_eligible` populations can be picked: tercile tiers
+    are computed from whole-window quantiles, so their membership is decided
+    after the fact and a rung-2 pick that used one would be leakage by
+    construction.
+
+    The folded bank nets must include the cost of being wrong about direction:
+    rung 1 scores its chosen direction with that side's own net array (built
+    mirrored by `economics.label_bank`), never by negating this side's net,
+    which would credit the flip with the round trip it actually pays.
+    """
+    horizon = int(horizon)
+    opposite = "SHORT" if side == "LONG" else "LONG"
+    for need in ((side, horizon), (opposite, horizon)):
+        if need not in bank:
+            raise KeyError(
+                f"label bank missing {need}; build it with "
+                f"economics.label_bank(..., sides=('LONG','SHORT'), "
+                f"horizons=({horizon},))")
+    if embargo is None:
+        embargo = int(features.base.max_lookback())
+    lab = bank[(side, horizon)]
+    net = np.asarray(lab["net"], dtype=float)
+    net_flip = np.asarray(bank[(opposite, horizon)]["net"], dtype=float)
+    n = net.size
+    fs = splits.walk_forward(n, min_train=min_train, folds=int(folds),
+                             purge=horizon, embargo=int(embargo))
+    usable_net = ~np.isnan(net)
+
+    eligible = candidates.ladder_eligible(pops)
+    by_key = {key: np.asarray(mask, dtype=bool) for key, mask, _ in eligible}
+
+    dirs, picks = [], []
+    rung1_chunks, rung2_chunks = [], []
+    pop_chunks = {key: [] for key, _, _ in pops}
+    for f in fs:
+        train = np.zeros(n, dtype=bool)
+        train[f["train"]] = True
+        test = np.zeros(n, dtype=bool)
+        test[f["test"]] = True
+
+        tr_signs = net[train & usable_net]
+        pos = int((tr_signs > 0).sum())
+        neg = int((tr_signs < 0).sum())
+        direction = side if pos >= neg else opposite
+        dirs.append(direction)
+        dnet = net if direction == side else net_flip
+        rung1_chunks.append(dnet[test & ~np.isnan(dnet)])
+
+        best, best_mean = None, None
+        for key in by_key:
+            v = net[train & usable_net & by_key[key]]
+            if not v.size:
+                continue
+            mean = float(v.mean())
+            if best_mean is None or mean > best_mean:
+                best, best_mean = key, mean
+        picks.append(best)
+        if best is not None:
+            rung2_chunks.append(net[test & usable_net & by_key[best]])
+
+        for key, mask, _ in pops:
+            m = np.asarray(mask, dtype=bool)
+            pop_chunks[key].append(net[test & usable_net & m])
+
+    rung1_oos = _pool_mean(rung1_chunks)
+    rung2_oos = _pool_mean(rung2_chunks)
+    oos_means = {key: _pool_mean(chunks) for key, chunks in pop_chunks.items()}
+    incremental = {key: (m - rung2_oos if not (np.isnan(m) or np.isnan(rung2_oos))
+                         else float("nan")) for key, m in oos_means.items()}
+    return {
+        "side": side,
+        "horizon": horizon,
+        "folds": int(folds),
+        "min_train": int(min_train),
+        "purge": horizon,
+        "embargo": int(embargo),
+        "n": n,
+        "rung0_do_nothing": 0.0,
+        "rung1_base_rate": {"direction_by_fold": dirs,
+                            "oos_mean_net_usd": rung1_oos},
+        "rung2_best_timing": {"pick_by_fold": picks,
+                              "oos_mean_net_usd": rung2_oos},
+        "oos_means": oos_means,
+        "incremental": incremental,
+        "fold_lines": [splits.describe(f) for f in fs],
+        "folds": fs,
+    }
 
 
 def _grid_rows(rows):

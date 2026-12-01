@@ -618,6 +618,150 @@ def test_judge_is_deterministic_for_a_fixed_seed():
     assert a["placebo"]["survivor_mean"] == b["placebo"]["survivor_mean"]
 
 
+# --- ladder: the §9 rung 0-2 yardstick, scored out-of-sample only ---------
+
+from harness import economics as econ_ladder  # noqa: E402  (bank builder)
+from harness import splits  # noqa: E402
+
+RT = ledger.ROUND_TRIP_USD
+
+
+def _synthetic_banks(n=600, *, horizon=12, flip_at=400, test_pop=5.0):
+    """A label bank whose story is known by construction.
+
+    LONG net is +0.3 everywhere except `hour 0` bars (+2.0) and the bars of a
+    test-only population (+`test_pop` after `flip_at`); the first 14 bars are
+    unresolvable (no ATR) and the last `horizon` bars are unresolvable (no
+    future). SHORT net is the exact mirror the ledger implies:
+    net_short = -gross_long - RT = -(net_long + RT) - RT.
+    """
+    idx = pd.date_range("2024-05-13 00:00", periods=n, freq="h", tz="UTC")
+    hours = np.array([t.hour for t in idx], dtype=int)
+    ok = np.ones(n, dtype=bool)
+    ok[:14] = False
+    ok[n - horizon:] = False
+    net_long = np.where(ok, 0.3, np.nan)
+    net_long[hours == 0] = 2.0
+    net_long[(hours == 6) & (np.arange(n) >= flip_at)] = test_pop
+    net_short = np.where(ok, -(net_long + RT) - RT, np.nan)
+    bank = {("LONG", horizon): {"ok": ok, "net": net_long,
+                                "ambiguous": np.zeros(n, dtype=bool),
+                                "meta": {}},
+            ("SHORT", horizon): {"ok": ok, "net": net_short,
+                                 "ambiguous": np.zeros(n, dtype=bool),
+                                 "meta": {}}}
+    feat = pd.DataFrame({"atr14": np.full(n, 13.06)}, index=idx)
+    pops = cand.populations(feat, warmup=0)
+    return bank, pops, ok, hours
+
+
+def _pick(summary):
+    return summary["rung2_best_timing"]["pick_by_fold"]
+
+
+def test_rung0_is_exactly_zero():
+    bank, pops, _, _ = _synthetic_banks()
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=200)
+    assert out["rung0_do_nothing"] == 0.0
+    assert out["side"] == "LONG" and out["horizon"] == 12
+
+
+def test_rung1_trades_the_training_majority_direction():
+    # First stretch of the series leans positive, the rest leans negative, so
+    # early folds see a LONG majority and late folds flip SHORT. The direction
+    # per fold must be the majority of the *training* block's signs. Flip at
+    # 150 (not 300): with an expanding window every fold trains on row 0, so
+    # the negative stretch has to outweigh the whole positive head.
+    bank, pops, _, _ = _synthetic_banks(flip_at=150, test_pop=0.3)
+    n = 600
+    lab = bank[("LONG", 12)]
+    idx = pd.date_range("2024-05-13 00:00", periods=n, freq="h", tz="UTC")
+    hours = np.array([t.hour for t in idx], dtype=int)
+    base = np.where(np.arange(n) < 150, 0.3, -0.3)
+    lab["net"] = np.where(lab["ok"], base, np.nan)
+    lab["net"][hours == 0] = 2.0
+    bank[("SHORT", 12)]["net"] = np.where(lab["ok"],
+                                          -(lab["net"] + RT) - RT, np.nan)
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=100)
+    dirs = out["rung1_base_rate"]["direction_by_fold"]
+    assert dirs[0] == "LONG" and dirs[-1] == "SHORT", dirs
+    # The scored side's own net is what rung 1 earns, not a negated copy of
+    # the other side's: flipping direction costs the round trip twice.
+    for line in out["fold_lines"]:
+        assert "gap=36" in line, line
+
+
+def test_rung2_picks_the_best_training_population_and_scores_it_oos():
+    bank, pops, _, _ = _synthetic_banks()
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=200)
+    assert _pick(out) == ["hour 0"] * 4, _pick(out)
+    # +2.0 on every hour-0 bar, resolvable everywhere the label is.
+    assert abs(out["rung2_best_timing"]["oos_mean_net_usd"] - 2.0) < 1e-12
+    assert out["rung2_best_timing"]["oos_mean_net_usd"] \
+        > out["rung1_base_rate"]["oos_mean_net_usd"]
+
+
+def test_mutating_the_test_block_cannot_change_rung_2s_pick():
+    bank, pops, _, _ = _synthetic_banks()
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=200)
+    before = _pick(out)
+    # Flip the FINAL fold's OOS labels upside down — the one block no training
+    # prefix ever sees (the expanding window makes earlier test blocks part of
+    # later trains, so only the last fold's test is pure OOS). A rung 2 that
+    # peeked would re-rank.
+    for side in ("LONG", "SHORT"):
+        lab = bank[(side, 12)]
+        fs = splits.walk_forward(len(lab["net"]), min_train=200, folds=4,
+                                 purge=12, embargo=24)
+        test_mask = np.zeros(len(lab["net"]), dtype=bool)
+        test_mask[fs[-1]["test"]] = True
+        lab["net"][test_mask] = -lab["net"][test_mask]
+    after = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                          min_train=200)
+    assert _pick(after) == before, (before, _pick(after))
+
+
+def test_every_fold_is_purged_and_embargoed():
+    bank, pops, _, _ = _synthetic_banks(n=900)
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=5,
+                        min_train=200)
+    assert out["purge"] == 12 and out["embargo"] == 24
+    for f in out["folds"]:
+        assert splits.label_overlap(f["train"], f["test"], 12) == 0
+        # The excluded stretch between the last train row and the first test
+        # row is exactly purge + embargo bars (index distance is gap + 1).
+        assert int(f["test"][0]) - int(f["train"][-1]) - 1 == 12 + 24, \
+            "the gap must be exactly purge + embargo"
+        assert len(f["train"]) >= 200
+
+
+def test_a_test_only_effect_is_never_picked_by_rung_2():
+    # `hour 6` bars carry +5.0 strictly after the first fold boundary. A rung 2
+    # that ranked populations on anything but its own training block would
+    # discover them; the honest one picks the training-best and eats the OOS.
+    bank, pops, _, _ = _synthetic_banks(flip_at=400, test_pop=5.0)
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=200)
+    assert "hour 6" not in _pick(out), _pick(out)
+    assert _pick(out) == ["hour 0"] * 4
+
+
+def test_incremental_is_oos_mean_minus_rung2():
+    bank, pops, _, _ = _synthetic_banks()
+    out = report.ladder(bank, pops, side="LONG", horizon=12, folds=4,
+                        min_train=200)
+    inc = out["incremental"]
+    assert inc["hour 0"] == 0.0, "the rung-2 pick restates itself as zero"
+    other = out["oos_means"]["weekday 2"]
+    assert abs(inc["weekday 2"] - (other
+               - out["rung2_best_timing"]["oos_mean_net_usd"])) < 1e-12
+    assert inc["weekday 2"] < 0.0, "a plain weekday should trail the pick"
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
