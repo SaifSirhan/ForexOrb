@@ -103,6 +103,21 @@ def yf_symbol(symbol):
     return instrument(symbol)["yf_symbol"]
 
 
+def feeds():
+    """The distinct tickers that serve the target instruments, in registry order.
+
+    XAUUSD and GC=F are the same market here - spot gold has no reliable
+    yfinance feed, so both resolve to GC=F - and iterating TARGETS instead
+    would alert twice for one bar. Rows are filed under the ticker that
+    supplied them, the same rule bars.fetch follows, so this returns tickers
+    rather than labels.
+    """
+    out = {}
+    for sym in TARGETS:
+        out.setdefault(yf_symbol(sym), True)
+    return list(out)
+
+
 def tick_usd(symbol):
     """USD price value of one tick. Never guesses.
 
@@ -228,29 +243,3 @@ ALERT_HEADER = [
     "range_pips",
     "close_price",
 ]
-
-
-# -- transitional aliases (DELETED IN TASK 3) --------------------------------
-
-# chart.py:22, chat_panel.py:46, monitor.py:54, ledger.py:54 and backtest.py:35
-# all read config.PAIRS at module import time, so removing these names in the
-# same edit that adds the registry would leave the GUI unlaunchable until three
-# later tasks land. Each alias is derived from the registry rather than
-# restated, so there is still exactly one number behind each value. Task 3
-# migrates the last consumer and deletes this block, with a test asserting the
-# names are gone.
-PAIRS = TARGETS
-PAIR_LABELS = {s: v["label"] for s, v in INSTRUMENTS.items()}
-PIP_SIZE_BY_PAIR = {s: v["tick_usd"] for s, v in INSTRUMENTS.items()
-                    if v["tick_usd"] is not None}
-PRICE_DECIMALS = {s: price_decimals(s) for s in PIP_SIZE_BY_PAIR}
-DEFAULT_PIP_SIZE = 0.0001          # the value that made gold look 1000x wider
-
-# The alerter predates the registry and is 1h-only end to end; it moves to an
-# explicit timeframe in Task 3. HISTORY_PERIOD stays a literal rather than
-# yf_args("1h")[1] (which is "1mo", a chart-sized window): the alerter has
-# always asked for 5d, and widening a live fetch window during a units refactor
-# is not a refactor.
-TIMEFRAME = "1h"
-INTERVAL_MINUTES = tf_minutes(TIMEFRAME)
-HISTORY_PERIOD = "5d"

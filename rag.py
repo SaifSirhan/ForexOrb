@@ -73,11 +73,6 @@ def _log_once(msg):
         print(f"[rag] {msg}", flush=True)
 
 
-def _pip_size(symbol):
-    """Price units per pip for `symbol`, from the shared config table."""
-    return config.PIP_SIZE_BY_PAIR.get(symbol, config.DEFAULT_PIP_SIZE)
-
-
 def _load_bars(symbol, tf, lookback_bars):
     """Newest `lookback_bars` rows for symbol+tf as ascending float arrays.
 
@@ -137,13 +132,13 @@ def _occurrences(o, h, l, c, name, last_observable):
     return hits
 
 
-def _outcome_stats(c, hits, pip):
+def _outcome_stats(c, hits):
     """Per-horizon up counts, totals and average absolute move for `hits`.
 
     An outcome is "up" when the close h bars later is above the close at the
-    occurrence bar. The average move is reported in pips using the shared
-    per-pair pip size, so the number matches how the rest of the project
-    talks about distance.
+    occurrence bar. Distances stay in USD price units here: the tick
+    conversion belongs to the reader, because an unregistered symbol has no
+    tick and dividing by a guessed one is how gold ended up 1000x wider.
     """
     stats = {}
     for hz in HORIZONS:
@@ -161,11 +156,11 @@ def _outcome_stats(c, hits, pip):
             moves.append(abs(delta))
         avg_move = (sum(moves) / len(moves)) if moves else 0.0
         stats[hz] = {"n_up": n_up, "n_total": n_total,
-                     "avg_move": avg_move / pip}
+                     "avg_move_usd": avg_move}
     return stats
 
 
-def _format_pattern(symbol, tf, name, stats):
+def _format_pattern(symbol, tf, name, stats, tick=None):
     """One bullet line for `name`, e.g. the shape in the handoff spec."""
     total = stats[HORIZONS[0]]["n_total"] if HORIZONS else 0
     parts = []
@@ -181,9 +176,12 @@ def _format_pattern(symbol, tf, name, stats):
     # The average move is only meaningful from the shortest horizon's
     # window, which is the one with the most observations; state which.
     avg_hz = HORIZONS[0]
-    avg = stats[avg_hz]["avg_move"]
+    avg = stats[avg_hz]["avg_move_usd"]
     sign = "+" if avg >= 0 else "-"
-    avg_text = f"Avg +{avg_hz} move: {sign}{abs(avg):.1f} pips."
+    if tick:
+        avg_text = f"Avg +{avg_hz} move: {sign}{abs(avg / tick):.1f} ticks."
+    else:
+        avg_text = f"Avg +{avg_hz} move: {sign}{abs(avg):.2f} USD."
     return f"- {name} (n={total}): " + ", ".join(parts) + f". {avg_text}"
 
 
@@ -241,15 +239,18 @@ def _build(symbol, tf, lookback_bars):
     if last_observable < patterns.WARMUP:
         return ""
 
-    pip = _pip_size(symbol)
+    try:
+        tick = config.tick_usd(symbol)
+    except config.UnknownInstrument:
+        tick = None
     lines = []
     for name in names:
         hits = _occurrences(o, h, l, c, name, last_observable)
         # Some occurrences may still sit within the last few bars of the
         # observable window for the LONGER horizons; _outcome_stats skips a
         # row when j + hz is out of range, so per-horizon totals can differ.
-        stats = _outcome_stats(c, hits, pip)
-        lines.append(_format_pattern(symbol, tf, name, stats))
+        stats = _outcome_stats(c, hits)
+        lines.append(_format_pattern(symbol, tf, name, stats, tick))
 
     if not lines:
         return ""

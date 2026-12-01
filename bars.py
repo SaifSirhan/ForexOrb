@@ -156,7 +156,7 @@ def _fetch_mt5(symbol, tf, n):
 def _fetch_yfinance(symbol, tf, n, period=None):
     """Fetch from yfinance. GC=F is the only symbol yfinance serves well."""
     interval, default_period = config.yf_args(tf)
-    yf_symbol = config.PAIRS[0] if config.PAIRS else "GC=F"
+    yf_symbol = config.yf_symbol(symbol)
 
     df = yf.Ticker(yf_symbol).history(period=period or default_period,
                                       interval=interval, auto_adjust=False)

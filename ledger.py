@@ -53,17 +53,24 @@ import store
 # no GC=F report ever reads. Same source of truth as chart.PAIR.
 DEFAULT_SYMBOL = config.DEFAULT_INSTRUMENT
 
-# -- fill model (all prices in instrument units, i.e. USD for gold) --------
-
-# Cost model — measured 2026-10-09 on MetaQuotes-Demo XAUUSD.
-# Samples: Asian (04:12 UTC) 39-52 pts; earlier spot checks 41-55 pts.
-# Worst observed: 55 pts. HALF_SPREAD = half of worst (0.275 -> 0.28).
-# SLIPPAGE = 15 pts, mid-range retail estimate.
-# 1 pt = 0.01 USD. Round trip = 2*HALF_SPREAD + SLIPPAGE = 0.71 USD.
+# -- fill model, in USD price units for the instrument being simulated -----
+#
+# Measured 2026-10-09 on MetaQuotes-Demo XAUUSD. Samples: Asian (04:12 UTC)
+# 39-52 broker points; earlier spot checks 41-55. Worst observed 55, so
+# HALF_SPREAD is half of that. These constants are USD, not broker points:
+# the broker's "point" is 0.01 on a 2-digit spot quote while GC=F ticks at
+# 0.10, and quoting a round-trip cost in points is how this file and config.py
+# ended up 10x apart. Convert with ledger.round_trip_ticks(symbol).
 # Re-measure across sessions (esp. 22:00-01:00 UTC) in a future pass.
 HALF_SPREAD = 0.28
 # Extra adverse allowance on entry, covering latency and imperfect fills.
 SLIPPAGE = 0.15
+ROUND_TRIP_USD = 2 * HALF_SPREAD + SLIPPAGE   # 0.71 USD
+
+
+def round_trip_ticks(symbol):
+    """Round-trip cost expressed in the instrument's own ticks."""
+    return ROUND_TRIP_USD / config.tick_usd(symbol)
 
 
 def cost_model_version() -> str:

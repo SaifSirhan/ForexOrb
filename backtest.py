@@ -196,13 +196,6 @@ def verdict(cell, baseline, min_samples=MIN_SAMPLES):
     return "noise", f"CI [{lo:.1%}, {hi:.1%}] straddles {baseline:.1%}"
 
 
-# config.PIP_SIZE_BY_PAIR is keyed by the yfinance tickers the alerter was
-# written against, so a broker name like XAUUSD misses the lookup and falls
-# through to the forex default of 0.0001 - inflating every gold move by
-# roughly 1000x. Gold is recognised by name instead.
-GOLD_PIP = config.PIP_SIZE_BY_PAIR.get("GC=F", 0.10)
-
-
 def split_check(bars, horizons=HORIZONS):
     """Backtest each half of the sample separately.
 
@@ -299,27 +292,28 @@ def print_split(bars, results, baselines, split, min_samples=MIN_SAMPLES):
               f"{' | '.join(parts)}  {mark} ({detail})")
 
 
-def pip_size(symbol):
-    """Price move per pip for `symbol`."""
-    known = config.PIP_SIZE_BY_PAIR.get(symbol)
-    if known is not None:
-        return known
-    name = symbol.upper()
-    if "XAU" in name or "GOLD" in name:
-        return GOLD_PIP
-    return config.DEFAULT_PIP_SIZE
+def tick_of(symbol):
+    """The registered tick size, or None when the symbol has no measured unit.
+
+    config.tick_usd raises rather than guessing; reporting the miss as None is
+    honest, whereas the old fallback printed a plausible 1000x-wrong figure.
+    """
+    try:
+        return config.tick_usd(symbol)
+    except config.UnknownInstrument:
+        return None
 
 
 def print_report(symbol, tf, bars, results, baselines, source, split=None,
                  min_samples=MIN_SAMPLES):
     """Human-readable table. Plain statements, no hype."""
-    ps = pip_size(symbol)
+    ps = tick_of(symbol)
     span = f"{bars.index[0]:%Y-%m-%d %H:%M} -> {bars.index[-1]:%Y-%m-%d %H:%M}"
 
     print(f"\nForexOrb backtest - {symbol} {tf}")
     print(f"  source   : {source}")
     print(f"  bars     : {len(bars)}  ({span} UTC)")
-    print(f"  pip      : {ps} USD per pip")
+    print(f"  tick     : {ps if ps is not None else 'unregistered - ticks suppressed'}")
 
     signals = results["signals"]
     total = sum(cell["n"] for cell in signals.values())
@@ -337,7 +331,7 @@ def print_report(symbol, tf, bars, results, baselines, source, split=None,
         base = baselines[step]
 
         print(f"    {'name':<24} {'dir':<6} {'n':>5} {'win%':>6} "
-              f"{'95% CI':>16} {'avg pips':>9} {'avg USD':>8}  verdict")
+              f"{'95% CI':>16} {'avg ticks':>9} {'avg USD':>8}  verdict")
         _row_block(signals, step, base, ps, min_samples)
 
         print(f"\n    per-pattern (each pattern's own bias, on every bar "
@@ -372,12 +366,13 @@ def _print_row(name, dirn, cell, baseline, ps, min_samples=MIN_SAMPLES):
     rate = cell["wins"] / n if n else 0.0
     lo, hi = wilson_interval(cell["wins"], n) if n else (0.0, 1.0)
     avg_move = (cell["move"] / n) if n else 0.0
-    avg_pips = (avg_move / ps) if ps else 0.0
+    # A dash, not a zero: 0.00 would read as a measured range of nothing.
+    avg_ticks = f"{avg_move / ps:>9.2f}" if ps else f"{'-':>9}"
     label, detail = verdict(cell, baseline, min_samples)
     mark = {"edge": "EDGE", "worse": "worse", "noise": "noise",
             "insufficient": "insuf"}[label]
     print(f"    {name:<24} {dirn:<6} {n:>5} {rate:>5.1%} "
-          f"[{lo:>5.1%},{hi:>5.1%}] {avg_pips:>9.2f} {avg_move:>8.2f}  "
+          f"[{lo:>5.1%},{hi:>5.1%}] {avg_ticks} {avg_move:>8.2f}  "
           f"{mark} ({detail})")
 
 
@@ -430,7 +425,7 @@ def main(argv=None):
             "bars": len(frame),
             "first": str(frame.index[0]),
             "last": str(frame.index[-1]),
-            "pip_size": pip_size(args.symbol),
+            "tick_usd": tick_of(args.symbol),
             "min_samples": args.min_samples,
             "baselines": {str(k): v for k, v in baselines.items()},
             "signals": {f"{d}|{s}": c for (d, s), c in results["signals"].items()},

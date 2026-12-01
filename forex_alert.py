@@ -31,6 +31,18 @@ log = logging.getLogger("forex_alert")
 TELEGRAM_URL = "https://api.telegram.org/bot{token}/sendMessage"
 REQUEST_TIMEOUT = 15
 
+# The alerter predates the registry and is 1h-only end to end. Before this it
+# inherited the window from three separate config constants (TIMEFRAME,
+# INTERVAL_MINUTES, HISTORY_PERIOD), which is one fact stored three ways.
+ALERT_TIMEFRAME = "1h"                                  # breakout is measured on H1 bars
+ALERT_INTERVAL = config.yf_args(ALERT_TIMEFRAME)[0]     # "1h"
+# Extra history so a full Asian session is always covered even with weekend
+# gaps or a short previous trading day. Deliberately NOT the registry's chart
+# period for 1h (config.yf_args("1h")[1] is "1mo"): 5d is what the alerter has
+# always asked for, and silently widening a live fetch window during a units
+# refactor is not a refactor.
+ALERT_HISTORY_PERIOD = "5d"
+
 
 # --------------------------------------------------------------------------
 # setup
@@ -92,8 +104,8 @@ def fetch_h1(pair: str) -> pd.DataFrame:
     Raises on network failure or on an unusable/empty response.
     """
     df = yf.Ticker(pair).history(
-        period=config.HISTORY_PERIOD,
-        interval=config.TIMEFRAME,
+        period=ALERT_HISTORY_PERIOD,
+        interval=ALERT_INTERVAL,
         auto_adjust=False,
     )
 
@@ -126,7 +138,8 @@ def fetch_h1(pair: str) -> pd.DataFrame:
 
 def closed_candles(df: pd.DataFrame, as_of: datetime) -> pd.DataFrame:
     """Keep only candles that have already closed at `as_of` (UTC)."""
-    close_time = df.index + pd.Timedelta(minutes=config.INTERVAL_MINUTES)
+    close_time = df.index + pd.Timedelta(
+        minutes=config.tf_minutes(ALERT_TIMEFRAME))
     return df[close_time <= as_of]
 
 
@@ -148,14 +161,15 @@ def asian_range(df: pd.DataFrame, day: datetime):
     return float(window["High"].max()), float(window["Low"].min()), len(window)
 
 
-def pip_size(pair: str) -> float:
-    """Price value of one point. Gold: 0.10 USD; forex fallback: 1 pipette."""
-    return config.PIP_SIZE_BY_PAIR.get(pair, config.DEFAULT_PIP_SIZE)
+def tick_usd(pair: str) -> float:
+    """USD price value of one tick. Raises config.UnknownInstrument rather
+    than guessing, because a silent 0.0001 fallback inflated gold ranges."""
+    return config.tick_usd(pair)
 
 
-def range_in_pips(pair: str, high: float, low: float) -> float:
-    """Range expressed in points (0.1 USD each for gold)."""
-    return round((high - low) / pip_size(pair), 1)
+def range_in_ticks(pair: str, high: float, low: float) -> float:
+    """Asian range in ticks: 0.10 USD each for GC=F."""
+    return round((high - low) / tick_usd(pair), 1)
 
 
 # --------------------------------------------------------------------------
@@ -216,10 +230,10 @@ def send_telegram(token: str, chat_id: str, text: str) -> bool:
 
 
 def append_csv(pair: str, direction: str, high: float, low: float,
-               pips: float, close: float, when: datetime) -> None:
+               ticks: float, close: float, when: datetime) -> None:
     os.makedirs(config.LOG_DIR, exist_ok=True)
     new_file = not os.path.exists(config.ALERT_CSV)
-    px = config.PRICE_DECIMALS.get(pair, 2)
+    px = config.price_decimals(pair)
 
     try:
         with open(config.ALERT_CSV, "a", newline="", encoding="utf-8") as fh:
@@ -232,7 +246,7 @@ def append_csv(pair: str, direction: str, high: float, low: float,
                 direction,
                 f"{high:.{px}f}",
                 f"{low:.{px}f}",
-                pips,
+                ticks,
                 f"{close:.{px}f}",
             ])
     except OSError as exc:
@@ -240,13 +254,13 @@ def append_csv(pair: str, direction: str, high: float, low: float,
 
 
 def format_alert(pair: str, direction: str, high: float, low: float,
-                 pips: float, close: float, candle_time: datetime) -> str:
-    label = config.PAIR_LABELS.get(pair, pair)
-    px = config.PRICE_DECIMALS.get(pair, 2)
+                 ticks: float, close: float, candle_time: datetime) -> str:
+    label = config.label(pair)
+    px = config.price_decimals(pair)
     stamp = candle_time.strftime("%Y-%m-%d %H:%M UTC")
     return (
         f"{label} {direction} | Asian range {high:.{px}f}\u2013{low:.{px}f} "
-        f"({pips:.1f} pts) | Close {close:.{px}f} | {stamp}"
+        f"({ticks:.1f} ticks) | Close {close:.{px}f} | {stamp}"
     )
 
 
@@ -279,7 +293,7 @@ def all_markets_closed(now: datetime) -> bool:
 def check_pair(pair: str, token: str, chat_id: str, state: dict,
                now: datetime) -> None:
     """Evaluate one pair. Any failure is logged and swallowed."""
-    label = config.PAIR_LABELS.get(pair, pair)
+    label = config.label(pair)
 
     try:
         df = fetch_h1(pair)
@@ -307,8 +321,8 @@ def check_pair(pair: str, token: str, chat_id: str, state: dict,
             return
 
         close = float(last["Close"])
-        pips = range_in_pips(pair, high, low)
-        px = config.PRICE_DECIMALS.get(pair, 2)
+        ticks = range_in_ticks(pair, high, low)
+        px = config.price_decimals(pair)
 
         if close > high:
             direction = "BREAK_UP"
@@ -316,7 +330,7 @@ def check_pair(pair: str, token: str, chat_id: str, state: dict,
             direction = "BREAK_DOWN"
         else:
             log.info("%-7s no break - close %.{0}f inside range %.{0}f-%.{0}f".format(px)
-                     % (label, close, low, high) + f" ({pips:.1f} pts)")
+                     % (label, close, low, high) + f" ({ticks:.1f} ticks)")
             return
 
         key = _state_key(pair, candle_time, direction)
@@ -325,12 +339,12 @@ def check_pair(pair: str, token: str, chat_id: str, state: dict,
                      label, direction, state[key])
             return
 
-        message = format_alert(pair, direction, high, low, pips, close, candle_time)
+        message = format_alert(pair, direction, high, low, ticks, close, candle_time)
         if send_telegram(token, chat_id, message):
-            append_csv(pair, direction, high, low, pips, close, candle_time)
+            append_csv(pair, direction, high, low, ticks, close, candle_time)
             state[key] = now.strftime("%Y-%m-%d %H:%M:%S")
             save_state(state)
-            log.info("%-7s ALERT %s (%.1f pts) - %s", label, direction, pips, message)
+            log.info("%-7s ALERT %s (%.1f ticks) - %s", label, direction, ticks, message)
         else:
             # Not recorded, so the next run retries the same break.
             log.info("%-7s ALERT %s NOT delivered - will retry next run",
@@ -358,7 +372,7 @@ def run_check() -> None:
         log.warning("Running without Telegram: breaks will be detected and "
                     "printed but not sent, and not written to the CSV.")
 
-    for pair in config.PAIRS:
+    for pair in config.feeds():
         check_pair(pair, token, chat_id, state, now)
 
     log.info("check done")

@@ -160,22 +160,6 @@ def test_tick_size_is_true_of_stored_bars():
         f"(n={len(flat)}); config.tick_usd is wrong or the feed changed")
 
 
-# -- transitional aliases ---------------------------------------------------
-
-def test_transitional_aliases_agree_with_the_registry():
-    """Old names must not become a second source of truth while they exist.
-    This check is deleted together with the aliases in Task 3."""
-    assert config.PAIRS == config.TARGETS
-    assert config.PIP_SIZE_BY_PAIR["GC=F"] == config.tick_usd("GC=F")
-    assert config.PRICE_DECIMALS["GC=F"] == config.price_decimals("GC=F")
-    assert config.PAIR_LABELS["GC=F"] == config.label("GC=F")
-    # The alerter is still hardcoded to 1h, so the aliases must reproduce that
-    # behaviour verbatim: this task cannot change a live alert window.
-    assert config.TIMEFRAME == "1h"
-    assert config.INTERVAL_MINUTES == config.tf_minutes("1h") == 60
-    assert config.HISTORY_PERIOD == "5d"
-
-
 # -- the merged tables ------------------------------------------------------
 
 def test_no_module_keeps_its_own_timeframe_table():
