@@ -266,13 +266,13 @@ class Trade:
                 self.tf, self.prior_status, self.cost_version)
 
 
-def _entry_price(open_px, direction):
+def entry_price(open_px, direction):
     """Next-bar open worsened by half-spread + slippage, on the entry side."""
     cost = HALF_SPREAD + SLIPPAGE
     return open_px + cost if direction == "LONG" else open_px - cost
 
 
-def _exit_price(raw_px, direction):
+def exit_price(raw_px, direction):
     """Exit level worsened by half a spread on the way out."""
     return raw_px - HALF_SPREAD if direction == "LONG" else raw_px + HALF_SPREAD
 
@@ -291,7 +291,7 @@ ATR_PERIOD = 14
 ATR_MULT = 1.5
 
 
-def _atr(h, l, c, i, period=ATR_PERIOD):
+def atr(h, l, c, i, period=ATR_PERIOD):
     """Average true range over `period` bars ending at i, or None.
 
     True range is max(high-low, |high-prev close|, |low-prev close|). Reads
@@ -318,10 +318,10 @@ def _stop_level(mode, signal_struct_level, direction, entry_px, o, h, l, c, i):
     if mode == STOP_NONE:
         return None
     if mode == STOP_ATR:
-        atr = _atr(h, l, c, i)
-        if atr is None:
+        atr_val = atr(h, l, c, i)
+        if atr_val is None:
             return None
-        offset = ATR_MULT * atr
+        offset = ATR_MULT * atr_val
         return entry_px - offset if direction == "LONG" else entry_px + offset
     return signal_struct_level
 
@@ -504,7 +504,7 @@ def simulate(bars, symbol=DEFAULT_SYMBOL, tf="15m", max_hold=MAX_HOLD_BARS,
             timed_out = held >= max_hold
 
             if hit_invalidation:
-                _close(open_trade, i, index[i], _exit_price(level, d),
+                _close(open_trade, i, index[i], exit_price(level, d),
                        "invalidation")
                 trades.append(open_trade)
                 open_trade = None
@@ -512,7 +512,7 @@ def simulate(bars, symbol=DEFAULT_SYMBOL, tf="15m", max_hold=MAX_HOLD_BARS,
                 # Fill at the next bar's open: the decision bar has closed.
                 k = i + 1
                 reason = "opposite signal" if opposite else "max hold"
-                _close(open_trade, k, index[k], _exit_price(float(o[k]), d),
+                _close(open_trade, k, index[k], exit_price(float(o[k]), d),
                        reason)
                 trades.append(open_trade)
                 open_trade = None
@@ -525,7 +525,7 @@ def simulate(bars, symbol=DEFAULT_SYMBOL, tf="15m", max_hold=MAX_HOLD_BARS,
             j = i + 1
             size = SIZE_BY_CONFIDENCE.get(signal.confidence, BASE_UNIT)
             size *= BASE_UNIT
-            entry_px = _entry_price(float(o[j]), signal.direction)
+            entry_px = entry_price(float(o[j]), signal.direction)
             stop = _stop_level(stop_mode, _signal_invalidation(signal),
                                signal.direction, entry_px, o, h, l, c, i)
             open_trade = Trade(
@@ -547,7 +547,7 @@ def simulate(bars, symbol=DEFAULT_SYMBOL, tf="15m", max_hold=MAX_HOLD_BARS,
     if open_trade is not None:
         i = n - 1
         d = open_trade.direction
-        _close(open_trade, i, index[i], _exit_price(float(c[i]), d),
+        _close(open_trade, i, index[i], exit_price(float(c[i]), d),
                "end of data")
         trades.append(open_trade)
 
