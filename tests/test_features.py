@@ -24,6 +24,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from features import base  # noqa: E402
 from features import timing  # noqa: E402
+from features import volatility  # noqa: E402
+
+import ledger  # noqa: E402
+import config  # noqa: E402
 
 
 def _frame(n=40, *, tz="UTC", columns=("Open", "High", "Low", "Close")):
@@ -192,6 +196,153 @@ def test_timing_family_declares_zero_lookback():
     for name in base.names("timing"):
         assert base.REGISTRY[name].lookback == 0, (name, base.REGISTRY[name].lookback)
     assert base.max_lookback(base.names("timing")) == 0
+
+
+# ---------------------------------------------------------------- Task 3
+
+
+def test_atr14_is_ledger_atr_and_nothing_else():
+    """One ATR model (ARCHITECTURE.md §8). The feature must equal the definition."""
+    rng = np.random.default_rng(2)
+    n = 200
+    idx = pd.date_range("2024-05-16 00:00", periods=n, freq="h", tz="UTC")
+    close = 2000 + np.cumsum(rng.normal(0, 3, n))
+    frame = pd.DataFrame({
+        "Open": close + rng.normal(0, 1, n),
+        "High": close + np.abs(rng.normal(0, 4, n)),
+        "Low": close - np.abs(rng.normal(0, 4, n)),
+        "Close": close,
+    }, index=idx)
+    col = base.build(frame, only=["atr14"])["atr14"]
+    o, h, l, c = (frame[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    ref = [ledger.atr(h, l, c, i) for i in range(n)]
+    for i, want in enumerate(ref):
+        if want is None:
+            assert np.isnan(col.iloc[i]), f"bar {i}: expected NaN, got {col.iloc[i]}"
+        else:
+            assert col.iloc[i] == want, f"bar {i}: {col.iloc[i]} != ledger {want}"
+    # The declared lookback is the row where the definition starts to exist.
+    assert np.isnan(col.iloc[ledger.ATR_PERIOD - 1])
+    assert col.iloc[ledger.ATR_PERIOD] == ref[ledger.ATR_PERIOD]
+
+
+def test_bar_range_and_realised_vol_on_known_numbers():
+    flat = _frame(30)
+    out = base.build(flat, only=["bar_range", "realised_vol12"])
+    # _frame ramps all four columns identically, so High == Low every bar.
+    assert (out["bar_range"] == 0.0).all(), out["bar_range"].iloc[:3].tolist()
+    assert out["realised_vol12"].iloc[:12].isna().all(), "needs 13 closes"
+
+    # realised_vol12 is the sample std of the last 12 one-bar log returns, and
+    # it is checked against that definition rather than against a hoped-for
+    # zero: a *linear* price ramp does not have constant log returns (log(1 + s/c)
+    # shrinks as c grows), so its measured vol is 8.96e-07, not nil. Asserting
+    # 0.0 here would fail on arithmetic instead of catching a bug.
+    lc = np.log(flat["Close"].to_numpy())
+    ref = float(np.std(lc[1:13] - lc[0:12], ddof=1))
+    assert abs(out["realised_vol12"].iloc[12] - ref) < 1e-15, (
+        out["realised_vol12"].iloc[12], ref)
+    assert ref < 1e-6, ref
+
+    # A genuinely dead close has no dispersion at all.
+    idx = pd.date_range("2024-05-16 00:00", periods=20, freq="h", tz="UTC")
+    still = np.full(20, 2000.0)
+    still_frame = pd.DataFrame({"Open": still, "High": still, "Low": still,
+                                "Close": still}, index=idx)
+    vol = base.build(still_frame, only=["realised_vol12"])["realised_vol12"]
+    assert vol.iloc[12] == 0.0, vol.iloc[12]
+
+    # And bar_range is not trivially zero: hand-set wicks, High - Low.
+    wick_idx = pd.date_range("2024-05-16 00:00", periods=3, freq="h", tz="UTC")
+    wicks = pd.DataFrame({"Open": 2000.0, "High": [2001.0, 2005.0, 2002.0],
+                          "Low": [1999.0, 1998.0, 2000.0], "Close": 2000.0},
+                         index=wick_idx)
+    got = base.build(wicks, only=["bar_range"])["bar_range"].tolist()
+    assert got == [2.0, 7.0, 2.0], got
+
+
+def _asian_frame():
+    """One UTC day: 00:00-04:00 prints a 20-point range, then it drifts flat."""
+    idx = pd.date_range("2024-05-16 00:00", periods=24, freq="h", tz="UTC")
+    close = np.full(24, 2000.0)
+    high = np.full(24, 2000.5)
+    low = np.full(24, 1999.5)
+    high[2] = 2010.0            # the window's high
+    low[3] = 1990.0             # the window's low
+    return pd.DataFrame({"Open": close, "High": high, "Low": low, "Close": close},
+                        index=idx)
+
+
+def test_asian_width_is_in_points_not_pips():
+    """The section 2 unit trap: a silent /tick_usd inflated gold ~1000x."""
+    frame = _asian_frame()
+    out = base.build(frame, only=["asian_width", "asian_position"])
+    tick = config.tick_usd("GC=F")
+    assert out["asian_width"].iloc[5] == 20.0, out["asian_width"].iloc[5]
+    assert out["asian_width"].iloc[5] != 20.0 / tick, "someone divided by a tick"
+    # The range is the *completed* 00:00-04:00 window, so it exists from 05:00
+    # and stays put through the session. A half-printed range is not the Asian
+    # range, and calling it that would let a 02:00 bar claim to know it.
+    assert np.isnan(out["asian_width"].iloc[2]), out["asian_width"].iloc[2]
+    assert np.isnan(out["asian_width"].iloc[4]), "the window is still open"
+    assert out["asian_width"].iloc[6] == 20.0
+    assert out["asian_width"].iloc[20] == 20.0
+    # 21:00 on belongs to the next day's range, which has not printed yet.
+    assert np.isnan(out["asian_width"].iloc[21]), out["asian_width"].iloc[21]
+    assert np.isnan(out["asian_width"].iloc[0]), out["asian_width"].iloc[0]
+    # close 2000 in [1990, 2010] is dead centre.
+    assert out["asian_position"].iloc[5] == 0.5, out["asian_position"].iloc[5]
+    assert out["asian_position"].iloc[20] == 0.5
+
+
+def test_asian_position_is_nan_on_a_flat_range():
+    idx = pd.date_range("2024-05-16 00:00", periods=8, freq="h", tz="UTC")
+    same = np.full(8, 2000.0)
+    frame = pd.DataFrame({"Open": same, "High": same, "Low": same, "Close": same},
+                         index=idx)
+    col = base.build(frame, only=["asian_position"])["asian_position"]
+    # A zero-width range has no position. Reporting 0.0 would read as "at the
+    # bottom of the range", which is a signal, and a false one.
+    assert col.isna().all(), col.tolist()
+
+
+def test_gap_bars_reports_the_weekend_hole_instead_of_zero():
+    idx = pd.DatetimeIndex(["2024-05-17 19:00", "2024-05-17 20:00",
+                            "2024-05-20 18:00", "2024-05-20 19:00"], tz="UTC")
+    v = np.full(4, 2000.0)
+    frame = pd.DataFrame({"Open": v, "High": v, "Low": v, "Close": v}, index=idx)
+    col = base.build(frame, only=["gap_bars"])["gap_bars"]
+    assert np.isnan(col.iloc[0]), "no previous bar to measure from"
+    assert col.iloc[1] == 0, col.iloc[1]
+    # Friday 20:00 -> Monday 18:00 is 70 hours; 69 of them are missing bars.
+    assert col.iloc[2] == 69, col.iloc[2]
+    assert col.iloc[3] == 0, col.iloc[3]
+
+
+def test_asian_range_needs_the_whole_window():
+    """A hole in the session is missing data, not a narrow range (section 6)."""
+    frame = _asian_frame().drop(pd.Timestamp("2024-05-16 02:00", tz="UTC"))
+    out = base.build(frame, only=["asian_width", "gap_bars"])
+    # The 2010 high was printed at 02:00. Without that bar the window reads
+    # 2000.5-1990 = 10.5 instead of 20.0: half the range, presented as fact.
+    assert np.isnan(out["asian_width"].loc[pd.Timestamp("2024-05-16 05:00", tz="UTC")]),\
+        "a 4-bar window was reported as the Asian range"
+    assert out["gap_bars"].loc[pd.Timestamp("2024-05-16 03:00", tz="UTC")] == 1
+
+
+def test_volatility_lookbacks_match_their_dependencies():
+    want = {
+        "atr14": ledger.ATR_PERIOD,
+        "bar_range": 0,
+        "realised_vol12": 12,
+        "gap_bars": 1,
+        "asian_width": config.SESSION_END_HOUR - config.ASIAN_START_HOUR - 1,
+        "asian_position": config.SESSION_END_HOUR - config.ASIAN_START_HOUR - 1,
+    }
+    for name, lb in want.items():
+        assert base.REGISTRY[name].lookback == lb, (
+            name, base.REGISTRY[name].lookback, lb)
+    assert base.max_lookback(base.names("volatility")) == 20
 
 
 def main():
