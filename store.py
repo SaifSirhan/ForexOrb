@@ -115,10 +115,35 @@ CREATE TABLE IF NOT EXISTS telegram_signals (
     pnl REAL,
     UNIQUE (channel, message_id)
 );
+
+CREATE TABLE IF NOT EXISTS paper_fills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    tf TEXT NOT NULL,
+    side TEXT NOT NULL,            -- LONG | SHORT (labels.triple_barrier.SIDES)
+    rung TEXT NOT NULL,            -- base_rate | timing | alert
+    rule TEXT NOT NULL,            -- what opened it: population key, or 'orb'
+    bar_ts INTEGER NOT NULL,       -- decision bar's open stamp (epoch s)
+    entry_ts INTEGER,
+    entry_px REAL,
+    exit_ts INTEGER,
+    exit_px REAL,
+    horizon INTEGER,
+    k REAL,
+    reason TEXT,                   -- pending | tp | sl | time | no_atr
+    ambiguous INTEGER NOT NULL DEFAULT 0,  -- 1: barrier and stop in one bar
+    net_usd REAL,                  -- NULL until resolved; costs inside (section 8)
+    cost_version TEXT,             -- ledger cost model the net was stamped under
+    refit_ts INTEGER,              -- which paper-state fit produced the decision
+    UNIQUE (symbol, tf, side, rung, rule, bar_ts)
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_open
+    ON paper_fills (symbol, tf, reason, bar_ts);
 """
 
 TABLES = ("bars", "alerts", "signals", "scans", "trades", "news",
-          "telegram_signals")
+          "telegram_signals", "paper_fills")
 
 
 def connect(path=None):

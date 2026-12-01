@@ -255,7 +255,7 @@ Requirements:
 
 ---
 
-## 10. `daemon.py` — headless runtime
+## 10. `daemon.py` — headless runtime (shipped as `runtime.py` + `tray.py`)
 
 Replaces the GUI-only model. Uses APScheduler 3.11.3 (already installed and already used
 by [forex_alert.py](forex_alert.py)).
@@ -286,6 +286,35 @@ archive.append → staleness gate → features.build → labels.refresh
   builds it via `python -m harness.report`), archive staleness, the per-round-trip
   cost, and the alert-only mode line. Chart, alert table, chat, and the manual trade
   panel are unchanged.
+
+**Status (2026-12-01): the runtime is `runtime.py` + `tray.py`, and it books a
+forward paper log.** Three files, no APScheduler — the loop is a `QTimer` in the
+tray and a `while True` in `--headless`, both calling the same Qt-free pass:
+
+- [runtime.py](runtime.py) — one pass: `archive.sync_all` → `paper.tick` →
+  `forex_alert.run_check` → `archive.staleness`, all on one clock. Every step is
+  wrapped, so a dead feed lands in `report["errors"]` instead of stopping the
+  archiver; `python -m runtime` exits non-zero when a pass had errors, which is
+  what a Task Scheduler task needs to be distinguishable from one that never ran.
+- [paper.py](paper.py) — §9 rung 1 and rung 2 booked forward into
+  `paper_fills` ([store.py](store.py)), plus the ORB alert history as its own
+  rung. `paper.tick` refits at most daily (`REFIT_MAX_AGE_H`), freezes the chosen
+  rule + `cost_version` in `logs/paper_state.json`, and from that point books
+  only bars printed **after** the refit: the pick is made on data it can never
+  later be scored against. `python paper.py --status` prints each cell's n, hit
+  rate, net/trade and `ledger.expectancy_verdict` — the same §9 gate, on live
+  data, needing 30 resolved trades per side with both halves agreeing.
+- [tray.py](tray.py) — the resident shell: tray icon, status line, Collect now,
+  Pause (persisted, so it survives a restart), Open desk, Build report. No main
+  window, alert-only, `--headless` for a console or a scheduled task, and
+  `--no-alerts` for a pass that archives and books without touching Telegram.
+
+Measured on the live archive at first run: 14,556 `GC=F` 1h bars, cost version
+`68c08fae51df`. Rung 1 is negative after costs on both sides (LONG −1.477,
+SHORT +0.126 USD/trade); the daily pick froze LONG `hour 19` (−0.016, n=621) and
+SHORT `hour 7` (+1.233, n=625). Those are the in-sample winners the §7 placebo
+called noise — the forward log is the only remaining way to answer them, and it
+now accumulates with the desk closed.
 
 ---
 
@@ -347,6 +376,8 @@ until the harness is known to reproduce §3. Do not attempt all nine in one pass
 | **Calibration**: reliability diagram within tolerance per fold | §9 |
 | **Staleness**: a frozen archive yields `DEGRADED` and zero alerts | §6 — the bug that started this |
 | **Golden report**: `report.py` output diffed against a fixture | Silent metric drift |
+| **Forward booking**: a refit books nothing from the training prefix, the newest bar stays pending, a tercile cut raises instead of leaking quantiles | §10 — the forward sample cannot be re-litigated after the fact |
+| **Pass resilience**: a dead feed, a failed alert or a thin archive is reported in `errors` and the rest of the pass still runs | §10 — unattended code may not die quietly |
 
 Existing [tests/test_rag.py](tests/test_rag.py) retires with the RAG path. `scipy 1.17.1`
 and `scikit-learn 1.9.1` are already installed — **no new dependencies required.**

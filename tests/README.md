@@ -282,3 +282,67 @@ checked by hand.
 
 
 
+
+## `test_paper.py` — the forward paper-trade log (ARCHITECTURE.md §10)
+
+    python tests/test_paper.py     # 18 checks
+
+No network and no shared database: every entry point takes a connection the
+test built, a state path in a temp dir, and an alert CSV path. The fixture
+series are synthetic on purpose — a rule booked on real gold bars is evidence,
+and evidence belongs in `logs/forex.db`, not in a test.
+
+What it pins, in the order the risk sits:
+
+- `describe_rule` refuses a tercile cut. `candidates.ladder_eligible` only
+  returns causal populations, so a quantile key reaching the forward log means
+  the caller picked something it was told not to pick — that raises rather than
+  leaking a whole-sample statistic into a per-bar decision.
+- `in_rule` reads one bar's own feature row, never the sample around it.
+- `pick` refuses a thin archive (`MIN_FIT_BARS`) and freezes `cost_version` with
+  the rule, so a re-costed ledger cannot inherit an old verdict.
+- `open_fills` is idempotent, skips the newest bar (its fill has not printed),
+  and books the timing rung only inside the picked population.
+- `resolve_fills` leaves a short-horizon row pending, and the stored net is the
+  stored fill pair to the cent — entry and exit are both quoted through the
+  spread, so the costs are inside the label rather than subtracted later (§8).
+- `cells` keeps fills in bar order. `ledger.expectancy_verdict` splits by
+  position and documents that the input must already be ordered by exit time,
+  so a sort here would corrupt the verdict, not just the display.
+- `pick` starts `last_booked_ts` at the newest bar it could see, and
+  `open_alert_fills` ignores breaks that predate the refit.
+- **A refit does not rewrite history.**
+  `test_a_stale_state_refits_without_rewrite_forward_history` is the whole point
+  of the design: without it, a daily refit re-books the training prefix as
+  "forward" fills and the six-month sample silently becomes the in-sample table
+  again.
+
+## `test_runtime.py` — one collection pass
+
+    python tests/test_runtime.py   # 14 checks
+
+The pass runs unattended for days, so the suite is mostly about failure: an
+injected sync that raises, an alert check that raises, a thin archive, a
+per-symbol fetch error. Each must land in `report["errors"]` while the other
+steps still run, and the connection the caller passed must still be open.
+`alert_csv` is injected so a test never reads the operator's real
+`logs/alerts.csv`. `format_line` is checked as one line with named errors, and
+`main`'s exit code is checked against the report — a scheduled task that
+always exits 0 is indistinguishable from one that never ran.
+
+## `test_tray.py` — the resident shell
+
+    python tests/test_tray.py      # 13 checks
+
+`QT_QPA_PLATFORM=offscreen`, a temp state file and a stubbed `runtime.collect`.
+The worker thread is drained with `processEvents()` under a deadline, so the
+signal has to arrive through the event loop for the check to pass — that is the
+evidence the Qt wiring works, not that the code compiles. Covered: pause
+surviving a restart, one pass at a time under a double click, a failing pass
+leaving the timer running, only a new bar or an error making a notification,
+that `--no-alerts` reaches `runtime.collect` (the first version of the worker
+read the tray's own flag only for the menu and the state file, so the
+suppressed pass still messaged Telegram — the check fails with
+`[{'alerts': True}]` when the forwarding is removed), and two source-level
+guards — `headless_loop` calls the same `runtime.collect` with the same flag,
+and nothing in the tray imports the broker/execution path.
