@@ -192,3 +192,79 @@ those only print inside the US session; worst-case age is 3,180–5,610 minutes,
 which is weekends. Stage 6 has to decide whether a 450-minute-old peer print
 counts as context or as noise.
 
+## `test_report.py` — the Stage 6 gate
+
+    python tests/test_report.py     # 50 checks
+    python -m harness.report        # the §7 report on the live archive
+    python -m harness.report --fixture   # the same report on the pinned window
+
+Sections mirror the modules: 18 population checks on a hand-built feature
+frame (partition arithmetic, the alias rule, the causal flag), 10 after-cost
+arithmetic checks (the always-LONG reconciliation against the plan's measured
+ground truth −1.477 USD / hit 0.4733 / PF 0.826 lives here), 7 judgement
+checks, 7 ladder checks, 8 report checks.
+
+**Why BH runs on `p_nw`, not the naive p.** Stage 5 measured it (table above):
+on 12-bar overlapping labels a *shuffled* grid averages 3.23 BH survivors
+against a 0.30 chance floor on naive p — twelvefold over-rejection — so BH on
+naive p would print §3 trap 1 as a finding. The report therefore judges the
+primary family on the Newey-West p-value, keeps the per-row Bonferroni |t|
+floor (per-row degrees of freedom: the thin 21:00 bucket needs a larger
+statistic than a 2,813-row weekday bucket), and refuses the naive column as a
+decision basis.
+
+**The ladder's no-peek test.** `test_mutating_the_test_block_cannot_change_rung_2s_pick`
+negates every label in the final fold's test block and requires rung 2's picks
+to be byte-identical. Only the *final* fold: with an expanding window, earlier
+test blocks become part of later training prefixes, so mutating them is
+training contamination, not a peek — the one block no training prefix ever
+sees is the last one.
+
+### What the golden fixture pins
+
+`tests/fixtures/report_v1.json` is one full `build_report()` over the pinned
+13,735-row window. The test rebuilds it in-process and diffs: the full ranked
+`(key, side, horizon)` order, the top-5 rows byte-identical, `m_primary`,
+`bh_clear`, every primary row's `clears_bh`/`clears_floor` flags, and the
+caveats list. Cross-process agreement with a committed artifact is the
+determinism proof — two in-process builds would cost ~2 minutes for the same
+information.
+
+**A changed cost model invalidates the golden file by design.**
+`cost_version` is inside the provenance block (`68c08fae51df` for
+HALF_SPREAD 0.28 / SLIPPAGE 0.15); re-measure the spread and the fixture's
+labels, means and verdicts are no longer the record — regenerate it
+deliberately, never silently:
+
+```python
+from harness import fixtures, report
+report.write(report.build_report(fixtures.recorded_window()),
+             json_path="tests/fixtures/report_v1.json")
+```
+
+### The Stage 6 measured read
+
+On the pinned window (m=192 primary tests): naive 70 clears, BH 49,
+Bonferroni-floor 16, against 9.6 expected by chance — and the placebo verdict
+is **noise**: cycle-spun label banks reach 58 BH survivors vs 49 real
+(max-|t| permutation p 0.015). The live-archive run agrees (65 vs 68 spun).
+The grid's survivor count cannot be told apart from a shuffled alignment, so
+the DECISION EVIDENCE block recommends *do nothing* on both sides and the
+alerts-vs-execution decision is handed back with exactly that evidence. The
+ranked top rows (SHORT, high-ATR terciles, +15.6 ticks/trade) do not clear
+BH; the rows that do clear are negative-expectancy. Ladders, purged
+walk-forward with purge=horizon and embargo=24: LONG rung 1 −0.445 USD vs
+rung 2 −0.822 USD (picks hour 18/19), SHORT rung 1 −1.705 vs rung 2 −0.429
+(picks hour 21/11) — nothing beats its own base rate after costs.
+
+### One measured consequence: the grid skips the iid interval
+
+`metrics.summary(iid=False)` exists because the ledger's percentile bootstrap
+is a Python loop: 49 populations × 2,000 resamples × ~4,500-row buckets cost
+~9 minutes per build for an interval no statistic in `judgement` reads. The
+grid's uncertainty story is the block CI (numpy, 2,000 resamples, block =
+horizon) plus Newey-West; `test_iid_interval_defers_to_the_ledger` still
+holds — any single candidate that deserves the full-precision interval calls
+`metrics.summary` with `iid=True` and gets the ledger's exact implementation.
+
+

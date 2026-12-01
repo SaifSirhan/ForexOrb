@@ -313,6 +313,11 @@ until the harness is known to reproduce §3. Do not attempt all nine in one pass
    numbers before trusting it with new ones.
 5. `features/` — timing + volatility first (proven), then macro, then peers.
 6. `report.py`. **Decision gate: only now, with evidence, choose alerts vs execution.**
+   **Status (Stage 6, 2026-12-01): built.** Measured verdict on the pinned window —
+   m=192 primary tests, BH 49 / floor 16 clears vs 9.6 expected, placebo verdict
+   `noise` (spun labels reach 58 survivors vs 49 real), both ladders negative after
+   costs → the evidence currently supports **do nothing** on both sides; the
+   alerts-vs-execution call stays with the user, and Stage 7 waits for it.
 7. `model/` baseline ladder.
 8. `daemon.py`, then alerts.
 9. Delete: vision/PNG capture, `rag.py` as grounding, FMP/BusinessQuant keys from
