@@ -1,0 +1,369 @@
+"""Stage 6 checks: candidates, economics, judgement, the ladder, the report.
+
+Hermetic where it can be. The populations tests run on a hand-built feature
+frame so the partition arithmetic is checkable by hand; the tests that need
+real bars read the pinned `tests/fixtures/` slice, never `logs/forex.db`,
+because §7's report is a claim about a fixed window and a suite that follows a
+growing archive cannot pin one.
+
+Standalone runner (no pytest in this environment): python tests/test_report.py
+"""
+
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from harness import candidates as cand  # noqa: E402
+from harness import grid  # noqa: E402
+import features.base as base  # noqa: E402
+
+
+def _feat(n=72, *, start="2024-05-13 00:00"):
+    """A synthetic *feature matrix* — what `features.base.build` returns.
+
+    Monday start, so the weekday buckets cover every row and the partition
+    arithmetic is checkable by hand; the weekend property gets its own test.
+    `hour` walks 0..23 three times, `ret12` crosses zero once, `asian_width` is
+    NaN for the last two bars, and each state column is a *different* function
+    of the clock: two monotone transforms of one column produce identical
+    tercile partitions, which the alias rule correctly collapses to a single
+    question — a fixture that did that by accident would make the declared
+    population counts unpassable for reasons the code cannot fix.
+    """
+    idx = pd.date_range(start, periods=n, freq="h", tz="UTC")
+    hours = np.array([t.hour for t in idx], dtype=int)
+    weekdays = np.array([t.weekday() for t in idx], dtype=int)
+    rng = np.random.default_rng(11)
+    out = pd.DataFrame({
+        "hour": hours,
+        "weekday": weekdays,
+        "is_asian_window": (hours >= 0) & (hours < 5),
+        "is_london_window": (hours >= 5) & (hours < 21),
+        "is_rollover": (hours >= 21) & (hours < 22),
+        "atr14": 8.0 + hours * 0.5,
+        "realised_vol12": 0.2 + weekdays * 0.35 + (hours % 4) * 0.01,
+        "bar_range": 1.0 + ((hours * 7) % 24) * 0.15,
+        "asian_width": np.where(hours < 22, 20.0 + ((hours * 5) % 11) * 1.3,
+                                np.nan),
+        "ret12": np.round(np.linspace(-0.03, 0.03, n), 6),
+        "DXY_ret1": np.round(rng.normal(0.0, 0.005, n), 8),
+        "DXY_age_min": np.zeros(n, dtype=float),
+    }, index=idx)
+    out.index.name = "time"
+    return out
+
+
+def _pop(pops, key):
+    for k, mask, meta in pops:
+        if k == key:
+            return mask, meta
+    raise KeyError(key)
+
+
+# --- timing_masks: the dedup Stage 6 owes Stage 4 -------------------------
+
+def test_timing_masks_is_the_recorded_twenty_nine():
+    masks = cand.timing_masks(_feat().index, warmup=0)
+    assert len(masks) == 29, len(masks)
+    assert [k for k, _ in masks] == ([f"hour {h}" for h in range(24)]
+                                     + [f"weekday {d}" for d in range(5)])
+
+
+def test_timing_masks_matches_grid_bucket_masks_exactly():
+    # The delegation is the point of this check: grid's keys, order and warmup
+    # rule must survive byte-identical or ARCHITECTURE.md §3's numbers die.
+    index = _feat(n=120).index
+    mine = cand.timing_masks(index, warmup=12)
+    theirs = grid.bucket_masks(index, warmup=12)
+    assert [k for k, _ in mine] == [k for k, _ in theirs]
+    for (k1, m1), (k2, m2) in zip(mine, theirs):
+        assert k1 == k2
+        assert m1.dtype == np.bool_ and m2.dtype == np.bool_
+        assert np.array_equal(m1, m2), k1
+
+
+def test_a_timing_mask_is_the_clock_hour_after_warmup():
+    # Independent of the delegation: row i counts iff i >= warmup and its stamp
+    # carries the hour. Computed here from the index, not from the module.
+    feat = _feat(n=48)
+    warmup = 6
+    for h in (0, 7, 23):
+        mask, _ = _pop(cand.populations(feat, warmup=warmup), f"hour {h}")
+        want = np.array([i >= warmup and t.hour == h
+                         for i, t in enumerate(feat.index)])
+        assert np.array_equal(mask, want), h
+
+
+# --- populations: shape and the invariants that make a table readable -----
+
+def test_every_population_is_a_bool_mask_of_frame_length():
+    feat = _feat()
+    pops = cand.populations(feat)
+    assert pops, "no populations declared"
+    for key, mask, meta in pops:
+        assert isinstance(key, str) and key, meta
+        assert mask.shape == (len(feat),), (key, mask.shape)
+        assert mask.dtype == np.bool_, key
+        assert set(("family", "feature", "level", "primary",
+                    "causal", "n", "thin")) <= set(meta), (key, sorted(meta))
+        assert meta["n"] == int(mask.sum()), key
+
+
+def test_the_timing_populations_partition_the_live_rows():
+    # 24 hour buckets cover every live bar exactly once. The 5 weekday buckets
+    # are disjoint and cover the Mon-Fri rows — and *only* those, because the
+    # §3 grid asks five weekdays and the market prints Sunday-evening bars at
+    # hours 22-23 that no weekday bucket owns. A warmup off-by-one or a stray
+    # AND breaks the hour half of this.
+    feat = _feat(n=72)
+    warmup = 5
+    pops = cand.populations(feat, warmup=warmup)
+    live = np.arange(len(feat)) >= warmup
+    hours = [m for k, m, _ in pops if k.startswith("hour ")]
+    assert len(hours) == 24
+    assert sum(int(m.sum()) for m in hours) == int(live.sum())
+    for a, b in zip(hours, hours[1:]):
+        assert not (a & b).any()
+    weekdays = [m for k, m, _ in pops if k.startswith("weekday ")]
+    assert len(weekdays) == 5
+    for a, b in zip(weekdays, weekdays[1:]):
+        assert not (a & b).any()
+    for m in weekdays:
+        assert (m & ~live).sum() == 0
+    # Nothing from the dead prefix leaks in.
+    for k, m, _ in pops:
+        assert not m[:warmup].any(), k
+
+
+def test_a_weekend_bar_is_in_no_weekday_bucket():
+    # GC=F prints Sunday evening at hours 22-23. Those rows belong to their
+    # hour bucket and to no weekday bucket — the §3 grid's own rule — so the
+    # report cannot quote "5 weekdays cover everything".
+    idx = pd.date_range("2024-05-18 22:00", periods=4, freq="h", tz="UTC")
+    assert [t.weekday() for t in idx][:1] == [5]   # Saturday guard
+    feat = _feat(24).reindex(pd.date_range("2024-05-13 00:00", periods=24,
+                                           freq="h", tz="UTC"))
+    feat = pd.concat([feat, pd.DataFrame(index=idx)]).sort_index()
+    pops = cand.populations(feat, warmup=0)
+    weekend = np.array([t.weekday() >= 5 for t in feat.index])
+    assert weekend.any(), "fixture lost its weekend"
+    covered = np.zeros(len(feat), dtype=bool)
+    for k, m, _ in pops:
+        if k.startswith("weekday "):
+            covered |= m
+    assert not (covered & weekend).any(), "a weekday bucket claimed a weekend"
+
+
+def test_terciles_are_disjoint_and_exhaustive_over_readable_rows():
+    feat = _feat()
+    pops = cand.populations(feat, warmup=0)
+    for f in cand.TERCILE_FEATURES:
+        if f not in feat.columns:
+            continue
+        parts = [m for k, m, meta in pops
+                 if meta["family"] == cand.FAMILY_STATE and meta["feature"] == f
+                 and meta["level"].startswith("t")]
+        assert len(parts) == 3, (f, len(parts))
+        for a, b in zip(parts, parts[1:]):
+            assert not (a & b).any(), f
+        col = feat[f].to_numpy(dtype=float)
+        want = ~np.isnan(col)
+        got = np.zeros(len(feat), dtype=bool)
+        for m in parts:
+            got |= m
+        assert np.array_equal(got, want), f
+
+
+def test_a_nan_row_belongs_to_no_tier():
+    # asian_width is NaN on the last two synthetic bars; inventing a tier for
+    # them would silently train on missing data.
+    feat = _feat()
+    pops = cand.populations(feat, warmup=0)
+    nan_rows = feat["asian_width"].isna().to_numpy()
+    assert nan_rows.any(), "fixture lost its NaNs"
+    for k, m, meta in pops:
+        if meta["feature"] == "asian_width":
+            assert not (m & nan_rows).any(), k
+
+
+def test_a_sign_bucket_is_the_sign_of_the_feature_not_a_cut():
+    feat = _feat()
+    mid = len(feat) // 2
+    # pandas 3.0 copy-on-write: chained assignment silently no-ops, so the flat
+    # bar is planted through iloc on the frame itself.
+    feat.iloc[mid, feat.columns.get_loc("ret12")] = 0.0
+    assert feat["ret12"].iloc[mid] == 0.0, "fixture lost its flat bar"
+    pops = cand.populations(feat, warmup=0)
+    pos, _ = _pop(pops, "ret12:pos")
+    neg, _ = _pop(pops, "ret12:neg")
+    col = feat["ret12"].to_numpy(dtype=float)
+    assert np.array_equal(pos, col > 0)
+    assert np.array_equal(neg, col < 0)
+    assert not (pos & neg).any()
+    assert not pos[mid] and not neg[mid], "a zero return is neither side"
+
+
+def test_the_causal_flag_separates_cut_based_populations():
+    # A tercile cut is computed from the whole window, so a row's membership
+    # depends on bars after it. That is fine for a descriptive report and
+    # disqualifying for an out-of-sample yardstick, so the module has to say
+    # which is which instead of leaving it to the reader.
+    pops = cand.populations(_feat(), warmup=0)
+    cut = [k for k, _, meta in pops if meta["level"].startswith("t")]
+    assert cut, "no tercile populations built"
+    for k, _, meta in pops:
+        if k in cut:
+            assert meta["causal"] is False, k
+        elif meta["family"] in (cand.FAMILY_TIMING, cand.FAMILY_STATE):
+            assert meta["causal"] is True, k
+
+
+def test_the_ladder_only_asks_causal_populations():
+    pops = cand.populations(_feat(), warmup=0)
+    eligible = cand.ladder_eligible(pops)
+    assert eligible, "the ladder would have no rung-2 candidates"
+    assert all(meta["causal"] for _, _, meta in eligible)
+    assert len(eligible) < len(pops), "nothing was filtered"
+
+
+def test_primary_and_exploratory_are_both_declared():
+    pops = cand.populations(_feat(), warmup=0)
+    prim = [meta["family"] for _, _, meta in pops if meta["primary"]]
+    expl = [meta["family"] for _, _, meta in pops if not meta["primary"]]
+    assert set(prim) == {cand.FAMILY_TIMING, cand.FAMILY_STATE}, sorted(set(prim))
+    assert cand.FAMILY_CROSS in set(expl), sorted(set(expl))
+    # Exploratory means exactly two things: cross-asset context, and a mask
+    # that duplicates an earlier question (the alias rule). Anything else
+    # marked non-primary would be a test the report scores but does not count.
+    for k, _, meta in pops:
+        if not meta["primary"]:
+            assert meta["family"] == cand.FAMILY_CROSS \
+                or "alias_of" in meta, k
+    assert any(meta.get("alias_of") == "hour 21"
+               for _, _, meta in pops), "the rollover alias did not fire"
+
+
+def test_a_missing_column_is_skipped_and_named_not_invented():
+    feat = _feat().drop(columns=["asian_width", "DXY_ret1"])
+    pops = cand.populations(feat, warmup=0)
+    assert not [k for k, _, m in pops if m["feature"] == "asian_width"]
+    assert not [k for k, _, m in pops if m["family"] == cand.FAMILY_CROSS]
+    # The skip has to be visible: a report that quietly lost twelve tests while
+    # still printing the old m is worse than one that refuses to run.
+    missing = cand.missing(feat)
+    assert "asian_width" in missing, missing
+    assert any("DXY" in name for name in missing), missing
+
+
+def test_n_tests_counts_the_declared_primary_family_only():
+    pops = cand.populations(_feat(), warmup=0)
+    primary = [p for p in pops if p[2]["primary"]]
+    assert cand.n_tests(pops) == len(primary) * len(cand.PRIMARY_HORIZONS) \
+        * len(cand.SIDES)
+    assert cand.n_tests(pops) == cand.n_tests(primary)
+    extra = list(pops) + [("vix:pos", np.ones(len(pops[0][1]), dtype=bool),
+                           {"family": cand.FAMILY_CROSS, "primary": False})]
+    assert cand.n_tests(extra) == cand.n_tests(pops), "exploratory rows moved m"
+    assert cand.n_tests(pops, horizons=cand.EXPLORATORY_HORIZONS) \
+        == cand.n_tests(pops)
+
+
+def test_families_counts_populations_per_family():
+    pops = cand.populations(_feat(), warmup=0)
+    fam = cand.families(pops)
+    assert set(fam) == {cand.FAMILY_TIMING, cand.FAMILY_STATE, cand.FAMILY_CROSS}
+    assert sum(fam.values()) == len(pops)
+    assert sum(cand.families(pops, primary_only=True).values()) \
+        == len([p for p in pops if p[2]["primary"]])
+
+
+def test_candidates_never_consults_a_forward_return():
+    # §7's populations are conditioning events read at the decision bar. If a
+    # label ever leaked into a mask, every bucket would look predictive.
+    path = os.path.join(_ROOT, "harness", "candidates.py")
+    with open(path, encoding="utf-8") as fh:
+        src = fh.read()
+    code = src.split('"""', 2)[2] if src.count('"""') >= 2 else src
+    for needle in ("forward_returns", "fwd", "shift(-", "triple_barrier",
+                   "label_frame"):
+        assert needle not in code, needle
+
+
+# --- the pinned slice: measured, so a change in the data is visible -------
+
+def test_grid_stats_still_answers_the_recorded_buckets():
+    from harness import fixtures
+    frame = fixtures.recorded_window()
+    rows = grid.grid_stats(frame["Close"].to_numpy(), frame.index, 12)
+    assert len(rows) == 29
+    by_key = {r["key"]: r for r in rows}
+    # §3: hour 21 looks strongest and is the emptiest — 171 rows once the
+    # unmeasurable 12-bar tail is dropped. The warmup rule is what produces it.
+    assert by_key["hour 21"]["n"] == 171, by_key["hour 21"]["n"]
+    assert by_key["weekday 1"]["n"] > 2_700, by_key["weekday 1"]["n"]
+
+
+def test_populations_on_the_pinned_slice_are_measured():
+    from harness import fixtures
+    frame = fixtures.recorded_window()
+    # No peer context: the cross-asset features are registered and `build`
+    # refuses to invent their columns, so the fixture run scores exactly the
+    # families the pinned slice can answer. `missing()` names the rest — the
+    # same helper the report's caveats print.
+    peers = set(base.names(family="cross_asset"))
+    only = [name for name in base.names() if name not in peers]
+    feat = base.build(frame, only=only)
+    assert len(feat.columns) == len(only)
+    pops = cand.populations(feat)
+    fam = cand.families(pops, primary_only=False)
+    assert fam == {"timing": 32, "state": 17}, fam
+    missing = cand.missing(feat)
+    assert all(name in missing for name in cand.peer_features()), missing
+    # 32 timing populations minus the one alias (is_rollover == hour 21)
+    # plus 17 state populations is the declared primary family.
+    n_primary = len(cand.primary(pops))
+    assert n_primary == 48, n_primary
+    assert cand.n_tests(pops) == n_primary * len(cand.PRIMARY_HORIZONS) \
+        * len(cand.SIDES), cand.n_tests(pops)
+    # The 21:00 rollover bucket is the emptiest hour in the recorded slice —
+    # §3 measured 171 rows at h=12 once the unmeasurable tail drops — and the
+    # module has to name it rather than let it hide inside a total.
+    thin = {k for k, m, meta in pops if meta["thin"]}
+    assert thin == {"is_rollover", "hour 21"}, thin
+    assert _pop(pops, "is_rollover")[0].sum() == _pop(pops, "hour 21")[0].sum()
+
+
+def main():
+    tests = [(n, f) for n, f in sorted(globals().items())
+             if n.startswith("test_") and callable(f)]
+    passed = 0
+    failed = []
+    for name, fn in tests:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed.append((name, exc))
+            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}", flush=True)
+        else:
+            passed += 1
+            print(f"[PASS] {name}", flush=True)
+
+    print(f"\n{passed}/{len(tests)} passed", flush=True)
+    if failed:
+        print("failures:", flush=True)
+        for name, exc in failed:
+            print(f"  - {name}: {exc}", flush=True)
+    sys.stdout.flush()
+    os._exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

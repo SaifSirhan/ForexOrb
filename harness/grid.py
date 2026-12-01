@@ -11,12 +11,9 @@ warmup/tail masking matches backtest.base_rates: rows
 
 import numpy as np
 
+from harness import candidates
 from labels import triple_barrier as tb
 from patterns import WARMUP
-
-HOURS = tuple(f"hour {h}" for h in range(24))
-WEEKDAYS = tuple(f"weekday {d}" for d in range(5))
-BUCKETS = HOURS + WEEKDAYS
 
 
 def forward(closes, horizon):
@@ -26,17 +23,13 @@ def forward(closes, horizon):
 
 
 def bucket_masks(index, *, warmup=WARMUP, n=None):
-    """(key, boolean mask) per bucket, warmup rows already excluded."""
-    n = len(index) if n is None else int(n)
-    hours = np.array([t.hour for t in index], dtype=int)
-    weekdays = np.array([t.weekday() for t in index], dtype=int)
-    live = np.arange(n) >= int(warmup)
-    out = []
-    for h in range(24):
-        out.append((f"hour {h}", live & (hours == h)))
-    for d in range(5):
-        out.append((f"weekday {d}", live & (weekdays == d)))
-    return out
+    """(key, boolean mask) per bucket, warmup rows already excluded.
+
+    The masks themselves live in `harness.candidates`, so §3's grid and Stage
+    6's report populations cannot drift into two different definitions of
+    "hour 21". The keys and the warmup rule are the record.
+    """
+    return candidates.timing_masks(index, warmup=warmup, n=n)
 
 
 def grid_stats(closes, index, horizon, *, warmup=WARMUP):
