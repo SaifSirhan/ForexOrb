@@ -77,7 +77,7 @@ def test_daily_uses_max():
 
 # -- sync ------------------------------------------------------------------
 
-def test_sync_writes_rows_under_the_requested_key():
+def test_sync_writes_bars_and_reports_the_span():
     conn, path = _db()
     try:
         got = archive.sync("GC=F", "1h", conn=conn, now=NOW,
@@ -173,28 +173,6 @@ def test_sync_rejects_an_unregistered_instrument():
         _cleanup(path)
 
 
-# -- peers ---------------------------------------------------------------
-
-def test_sync_all_covers_targets_and_peers():
-    """Peer history is as time-gated as the target's and costs nothing to
-    start now, so the archive walks the whole registry."""
-    conn, path = _db()
-    seen = []
-
-    def _spy(**kw):
-        seen.append((kw["symbol"], kw["tf"]))
-        return _frame("2026-11-30 00:00", 3)
-
-    try:
-        rows = archive.sync_all(tfs=["1h"], conn=conn, now=NOW, fetch=_spy)
-        want = {(s, "1h") for s in config.TARGETS + config.PEERS}
-        assert want <= set(seen), want - set(seen)
-        assert len(rows) == len(seen)
-    finally:
-        conn.close()
-        _cleanup(path)
-
-
 # -- staleness gate --------------------------------------------------------
 
 def test_fresh_archive_allows_alerts():
@@ -276,6 +254,118 @@ def test_the_real_outage_shape_is_caught():
         assert not ok
         # The refusal quotes the same number the dict reports, in hours.
         assert f"{info['age_seconds'] / 3600:.1f}" in why, why
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+# -- closed bars only ------------------------------------------------------
+
+def test_sync_never_stores_a_forming_bar():
+    """bars.fetch returns the still-forming candle as its last row - that is
+    why forex_alert.fetch_h1 drops one row every run. An append-only archive
+    cannot keep it: a partial bar is indistinguishable from a closed one to a
+    reader, and if this is the last run before the feed dies, nothing ever
+    corrects it. Measured 2026-12-01: the seeded 1h/4h/1D series each ended on
+    a bar that had not closed yet.
+    """
+    conn, path = _db()
+    at = datetime(2026, 12, 1, 10, 30, tzinfo=timezone.utc)
+    try:
+        # Bars opening 08:00, 09:00, 10:00 against a 10:30 clock: only the
+        # first two have closed.
+        got = archive.sync("GC=F", "1h", conn=conn, now=at,
+                           fetch=lambda **kw: _frame("2026-12-01 08:00", 3))
+        want = [int(datetime(2026, 12, 1, h, 0, tzinfo=timezone.utc)
+                    .timestamp()) for h in (8, 9)]
+        have = [r["ts"] for r in conn.execute(
+            "SELECT ts FROM bars WHERE tf = '1h' ORDER BY ts").fetchall()]
+        assert have == want, have
+        assert got["added"] == 2, got
+        assert got["n_after"] == 2, got
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_daily_waits_for_the_next_session():
+    """The daily label does not sit where the arithmetic assumes. Measured
+    2026-12-01 04:31 UTC: the newest 1D row was stamped 2026-11-30 05:00, so
+    `ts + 1 day` declared it closed 31 minutes ago - yet its low was 3613.1,
+    which is the 02:00 UTC low of the session still printing. yfinance stamps
+    a futures daily bar at exchange midnight and the session runs hours past
+    it, so for 1D the only reliable proof of closure is that the feed has
+    moved on to a later bar. Daily history is uncapped ("max"), so trailing
+    by one session costs nothing that cannot be fetched back.
+    """
+    conn, path = _db()
+    at = datetime(2026, 12, 1, 5, 30, tzinfo=timezone.utc)
+    try:
+        # Two daily bars, 11-29 and 11-30, against a 11-30 + 24 h clock: the
+        # arithmetic rule would accept both. 11-30 is the forming session.
+        got = archive.sync("GC=F", "1D", conn=conn, now=at,
+                           fetch=lambda **kw: _frame("2026-11-29", 2,
+                                                     minutes=1440))
+        have = [r["ts"] for r in conn.execute(
+            "SELECT ts FROM bars WHERE tf = '1D' ORDER BY ts").fetchall()]
+        assert have == [int(datetime(2026, 11, 29, tzinfo=timezone.utc)
+                            .timestamp())], have
+        assert got["added"] == 1, got
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_reports_when_nothing_has_closed():
+    """A short timeframe fetched seconds after a bar opens has no closed bar
+    to offer. That is a skip, not an error and not a silent zero."""
+    conn, path = _db()
+    at = datetime(2026, 12, 1, 10, 0, 30, tzinfo=timezone.utc)
+    try:
+        got = archive.sync("GC=F", "1h", conn=conn, now=at,
+                           fetch=lambda **kw: _frame("2026-12-01 10:00", 1))
+        assert got["added"] == 0, got
+        assert got["skipped"] == "no closed bars in window", got
+        assert got["error"] is None, got
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_spot_label_files_rows_under_the_feed_that_supplied_them():
+    """XAUUSD has no reliable yfinance feed: the registry serves it from GC=F.
+    Writing those rows under the XAUUSD key would mint a second gold series
+    that is byte-identical to GC=F and reads like spot, so a stage-5 basis
+    feature would find a $0 basis where the real one is $5-15. config.feeds()
+    exists for the same reason in the alerter."""
+    conn, path = _db()
+    try:
+        got = archive.sync("XAUUSD", "1h", conn=conn, now=NOW,
+                           fetch=lambda **kw: _frame("2026-11-30 00:00", 24))
+        assert got["symbol"] == "GC=F", got
+        assert store.bar_span(conn, "XAUUSD", "1h")["n"] == 0
+        assert store.bar_span(conn, "GC=F", "1h")["n"] == 24
+    finally:
+        conn.close()
+        _cleanup(path)
+
+
+def test_sync_all_fetches_each_market_once():
+    """Targets are resolved to feeds, not labels: GC=F and XAUUSD are one
+    market, and two series for one feed is the duplication the registry
+    exists to prevent. Peers are all distinct tickers."""
+    conn, path = _db()
+    seen = []
+
+    def _spy(**kw):
+        seen.append((kw["symbol"], kw["tf"]))
+        return _frame("2026-11-30 00:00", 3)
+
+    want = {(feed, "1h") for feed in config.feeds() + config.PEERS}
+    try:
+        rows = archive.sync_all(tfs=["1h"], conn=conn, now=NOW, fetch=_spy)
+        assert set(seen) == want, (set(seen) ^ want)
+        assert len(rows) == len(seen)
     finally:
         conn.close()
         _cleanup(path)

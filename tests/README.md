@@ -24,3 +24,26 @@ absurd 99% injected base rate, while the RAG block was verifiably in the
 prompt (+121 prompt tokens). Conclusion recorded at the time: the retrieved
 base rates reach the model but do not move its structured decision, so RAG
 is decorative on this model. Re-run those two by hand if the model changes.
+
+## `test_rag.py` is not hermetic — read this before trusting a red run
+
+Unlike `test_archive.py`, which injects both its fetcher and its database,
+`test_rag.py` reads the live `logs/forex.db` and asks it for a fixture
+(`_first_pattern_with_sample`: "a candlestick pattern on the newest closed
+bar with at least `MIN_SAMPLE` occurrences"). When the market currently
+prints no pattern on that bar, the fixture is `None` and the checks that
+depend on it fail as *"need a detected pattern"*, *"expected a non-empty
+block"*, *"no RAG block in the outgoing messages"* — the code under test is
+fine, the sample is absent.
+
+Measured 2026-12-01: 13/21 against the freshly seeded archive (`detect_all`
+returned nothing on the newest closed 1h bar at 03:00 UTC) and 21/21 against
+`logs/forex.pre-archive-2026-12-01.db` with the same code. The archive
+seeding is what moved the fixture, not a change to `rag.py`.
+
+The fix is to pin the frame — build a synthetic series known to contain a
+pattern with a known sample size, the way `test_archive._frame` builds its
+bars — instead of praying the market cooperates on the day the suite runs.
+That is stage-3 work (the harness needs pinned fixtures anyway); until then,
+compare a red `test_rag` run against the pre-archive DB before reading it as
+a regression.
