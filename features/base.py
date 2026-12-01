@@ -32,6 +32,15 @@ class UnknownFeature(KeyError):
     """No feature is registered under that name."""
 
 
+class MissingContext(KeyError):
+    """A feature needs data the frame does not carry and `build` was not given.
+
+    Failing here is the point: a cross-asset feature that silently returned NaN
+    when its peer series was absent would look exactly like a market with no
+    print, and the report could not tell the two apart.
+    """
+
+
 class Feature:
     """One named, lookback-stamped computation over a frame prefix."""
 

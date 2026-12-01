@@ -24,6 +24,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from features import base  # noqa: E402
 from features import timing  # noqa: E402
+from features import cross_asset  # noqa: E402
 from features import momentum  # noqa: E402
 from features import volatility  # noqa: E402
 
@@ -415,6 +416,163 @@ def test_momentum_lookbacks_and_no_forward_names():
     # the name itself is not allowed anywhere in the registry.
     forward = [n for n in base.REGISTRY if n.startswith(("fwd_", "next_", "future_"))]
     assert not forward, forward
+
+
+# ---------------------------------------------------------------- Task 5
+
+
+def _gold(n=6):
+    idx = pd.date_range("2024-05-16 00:00", periods=n, freq="h", tz="UTC")
+    c = np.full(n, 2000.0)
+    return pd.DataFrame({"Open": c, "High": c + 1, "Low": c - 1, "Close": c},
+                        index=idx)
+
+
+def _peer(stamps, closes):
+    idx = pd.DatetimeIndex([pd.Timestamp(s, tz="UTC") for s in stamps])
+    c = np.asarray(closes, dtype=float)
+    return pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c}, index=idx)
+
+
+def _ctx(pairs):
+    return {"peers": dict(pairs)}
+
+
+def test_asof_never_reaches_a_peer_bar_that_has_not_closed():
+    gold = _gold(5)
+    # 100 -> 110 -> 125 is deliberately not geometric: a sequence whose two
+    # returns are equal could not tell "used the 02:00 print" apart from
+    # "used the 01:00 print".
+    ctx = _ctx([("DXY", _peer(["2024-05-16 00:00", "2024-05-16 01:00",
+                               "2024-05-16 02:00", "2024-05-16 05:00"],
+                              [100.0, 110.0, 125.0, 1000.0]))])
+    col = base.build(gold, only=["DXY_ret1"], ctx=ctx)["DXY_ret1"]
+    # The gold bar stamped 02:00 closes at the same instant as the DXY bar
+    # stamped 02:00, so that print is known to it.
+    assert abs(col.iloc[2] - np.log(125.0 / 110.0)) < 1e-12, col.iloc[2]
+    assert abs(col.iloc[1] - np.log(110.0 / 100.0)) < 1e-12, col.iloc[1]
+    # Every gold bar through 04:00 keeps resolving to the 02:00 print.
+    assert abs(col.iloc[4] - np.log(125.0 / 110.0)) < 1e-12, col.iloc[4]
+    # The 05:00 spike is a 2.08-log move if it leaks. It must not appear.
+    assert col.max() < 0.2, col.tolist()
+
+
+def test_a_peer_revision_moves_the_revision_and_the_rows_after():
+    """The point-in-time row of ARCHITECTURE.md section 13."""
+    gold = _gold(5)
+    stamps = ["2024-05-16 00:00", "2024-05-16 01:00", "2024-05-16 02:00",
+              "2024-05-16 03:00"]
+    before = base.build(gold, only=["DXY_ret1", "DXY_age_min"],
+                        ctx=_ctx([("DXY", _peer(stamps, [100.0, 101.0, 102.0, 103.0]))]))
+    # A revision lands on the 02:00 print *after* it was first reported.
+    after = base.build(gold, only=["DXY_ret1", "DXY_age_min"],
+                       ctx=_ctx([("DXY", _peer(stamps, [100.0, 101.0, 999.0, 103.0]))]))
+    # Rows 0-1 resolve to the untouched 00:00 and 01:00 prints.
+    pd.testing.assert_series_equal(before["DXY_ret1"].iloc[:2],
+                                   after["DXY_ret1"].iloc[:2])
+    pd.testing.assert_series_equal(before["DXY_age_min"].iloc[:2],
+                                   after["DXY_age_min"].iloc[:2])
+    # The row that resolves to the revised print does see it, and so does the
+    # row after it — a feature that ignored restatements would be stale, not
+    # causal.
+    assert abs(after["DXY_ret1"].iloc[2] - np.log(999.0 / 101.0)) < 1e-12
+    assert before["DXY_ret1"].iloc[3] != after["DXY_ret1"].iloc[3], (
+        "the revision did not reach the bar it should affect")
+    assert abs(after["DXY_ret1"].iloc[3] - np.log(103.0 / 999.0)) < 1e-12
+
+
+def test_an_earlier_peer_bar_moves_the_early_values():
+    """Not frozen: a series that ignores data arriving *before* its window is
+    being cached wrong, and that looks identical to causality until it matters."""
+    gold = _gold(4)
+    narrow = base.build(gold, only=["DXY_ret1"],
+                        ctx=_ctx([("DXY", _peer(["2024-05-16 01:00",
+                                                 "2024-05-16 02:00"],
+                                                [100.0, 110.0]))]))
+    wide = base.build(gold, only=["DXY_ret1"],
+                      ctx=_ctx([("DXY", _peer(["2024-05-16 00:00",
+                                               "2024-05-16 01:00",
+                                               "2024-05-16 02:00"],
+                                              [90.0, 100.0, 110.0]))]))
+    assert np.isnan(narrow["DXY_ret1"].iloc[0]), "no peer bar at or before 00:00"
+    assert abs(wide["DXY_ret1"].iloc[1] - np.log(100.0 / 90.0)) < 1e-12, (
+        "backfilling an earlier bar changed nothing")
+
+
+def test_age_reports_the_hole_instead_of_hiding_it():
+    gold = _gold(5)
+    out = base.build(gold, only=["DXY_ret1", "DXY_age_min"],
+                     ctx=_ctx([("DXY", _peer(["2024-05-16 00:00",
+                                              "2024-05-16 03:00"],
+                                             [100.0, 121.0]))]))
+    # 01:00 and 02:00 still resolve to the 00:00 print. The value is carried and
+    # the age says so; nothing is interpolated across the missing hours.
+    assert out["DXY_age_min"].iloc[0] == 0.0
+    assert out["DXY_age_min"].iloc[1] == 60.0
+    assert out["DXY_age_min"].iloc[2] == 120.0
+    assert out["DXY_age_min"].iloc[3] == 0.0
+    assert np.isnan(out["DXY_ret1"].iloc[0]), "no prior peer bar to difference"
+    assert abs(out["DXY_ret1"].iloc[4] - np.log(121.0 / 100.0)) < 1e-12
+
+
+def test_a_second_resolution_peer_still_joins():
+    """The archive stores epoch seconds, the pinned fixture is microseconds.
+
+    merge_asof refuses mismatched datetime64 units, so a real 1h peer read
+    against a real gold frame used to raise MergeError while every synthetic
+    test here stayed green.
+    """
+    gold = _gold(4)
+    gold.index = gold.index.as_unit("us")
+    peer = _peer(["2024-05-16 00:00", "2024-05-16 01:00", "2024-05-16 02:00"],
+                 [100.0, 110.0, 125.0])
+    peer.index = peer.index.as_unit("s")
+    out = base.build(gold, only=["DXY_ret1", "DXY_age_min"], ctx=_ctx([("DXY", peer)]))
+    assert abs(out["DXY_ret1"].iloc[2] - np.log(125.0 / 110.0)) < 1e-12
+    assert out["DXY_age_min"].iloc[3] == 60.0
+
+
+def test_cross_asset_names_come_from_the_instrument_registry():
+    peers = [v["label"] for v in config.INSTRUMENTS.values() if v["role"] == "peer"]
+    targets = [v["label"] for v in config.INSTRUMENTS.values() if v["role"] == "target"]
+    registered = base.names("cross_asset")
+    for label in peers:
+        assert f"{label}_ret1" in registered, label
+        assert f"{label}_age_min" in registered, label
+    for label in targets:
+        assert not any(n.startswith(label) for n in registered), (
+            f"the target instrument {label} cannot be its own peer feature")
+
+
+def test_missing_peer_context_names_the_loader():
+    try:
+        base.build(_gold(3), only=["DXY_ret1"])
+    except base.MissingContext as exc:
+        assert "load_peers" in str(exc), str(exc)
+    else:
+        raise AssertionError("expected MissingContext without a peer ctx")
+
+
+def test_load_peers_reads_once_per_instrument_not_once_per_feature():
+    calls = []
+
+    def fake_loader(symbol, tf):
+        calls.append((symbol, tf))
+        return _peer(["2024-05-16 00:00", "2024-05-16 01:00"], [100.0, 101.0]), "fake"
+
+    ctx = cross_asset.load_peers("1h", loader=fake_loader)
+    n_peers = len([s for s, v in config.INSTRUMENTS.items() if v["role"] == "peer"])
+    assert len(calls) == n_peers, calls
+    assert set(calls) == {(s, "1h") for s, v in config.INSTRUMENTS.items()
+                          if v["role"] == "peer"}
+    assert len(ctx["peers"]) == n_peers
+
+
+def test_cross_asset_reads_no_gold_bars_so_it_adds_no_lookback():
+    # lookback counts bars of *this frame*. A peer is external context, so the
+    # embargo must not grow by 24 hours of DXY history it never touches.
+    for name in base.names("cross_asset"):
+        assert base.REGISTRY[name].lookback == 0, name
 
 
 def main():
