@@ -99,7 +99,7 @@ noise — but not enough to select the winners and bank them.
 | **yfinance** | working, current | Primary OHLC for target + peers. Caps: 15m→60d, 1h→730d, 1D→max |
 | **biquote** | working, keyless (67 US events verified) | **Primary** macro calendar (was fallback) |
 | **MT5** | package 5.0.5430 present, `initialize()` fails auth | Optional deep intraday + execution, only after manual terminal login |
-| Finnhub | calendar 403, GC=F quote returns zeros | Removed from the calendar chain |
+| Finnhub | calendar 403, GC=F quote returns zeros | Last-resort fallback only — asked when biquote returns nothing |
 | FMP | all endpoints 403 "Legacy Endpoint" | **Deleted** — no subscription |
 | BusinessQuant | 403, needs email+password absent from `.env` | **Deleted** |
 | DeepSeek | working | Optional prose-explainer only. **Zero decision authority** |
@@ -163,8 +163,9 @@ and everything downstream depends on it: tz-aware UTC `DatetimeIndex`, columns
 `DX-Y.NYB`, `^TNX`, `SI=F`, `CL=F`, `^GSPC`, `^VIX`. Reuses the frame contract; adds no
 new data shape.
 
-**`events.py`** — kept as the calendar provider, with biquote promoted to primary and
-Finnhub dropped from the calendar path. Retains the `limit=1000` lesson from
+**`events.py`** — kept as the calendar provider, with biquote asked first and
+Finnhub kept as a fallback it should never need to reach. Retains the
+`limit=1000` lesson from
 [events.py:66](events.py#L66): biquote silently truncates to a 200-row page and dropped
 NFP entirely.
 

@@ -7,13 +7,14 @@ table is the durable fallback when the network is down.
 
 Provider chain for the calendar, first success wins:
 
-    Finnhub  -> biquote -> (cached news table) -> empty
+    biquote  -> Finnhub -> (cached news table) -> empty
 
-Finnhub is tried first and needs FINNHUB_API_KEY; on this install it
-returns 403 so biquote is the provider that actually populates the cache.
-biquote needs no key at all. A failed provider is skipped with one warning
-and the chain continues; a key-less install is not an error while some
-keyless provider can still answer.
+biquote is asked first because it needs no key and is the branch that
+answers on this install. Finnhub needs FINNHUB_API_KEY and returns 403
+here whatever the key holds, so it is the fallback: it only earns a
+request when biquote is absent, empty or failing. A failed provider is
+skipped with one warning and the chain continues; a key-less install is
+not an error while some keyless provider can still answer.
 
 The context line injected into the chat is built from that cache, so the
 send path never blocks on the network:
@@ -86,6 +87,22 @@ _IMPACT_NUMBERS = {"high": 3, "medium": 2, "med": 2, "low": 1}
 
 def _log(msg):
     print(f"[events] {msg}")
+
+
+_warned = set()
+
+
+def _log_once(msg):
+    """Repeat-suppressing warning for a provider that fails identically.
+
+    The Finnhub calendar answers HTTP 403 on this install whatever the key
+    is, every call, forever. One line per distinct message keeps it visible
+    without filling the console the desk runs in.
+    """
+    if msg in _warned:
+        return
+    _warned.add(msg)
+    _log(msg)
 
 
 def _gold_relevant(name):
@@ -245,22 +262,23 @@ def fetch_calendar_biquote():
 def fetch_calendar_any():
     """First provider in the chain to return a non-empty list wins.
 
-    Tries Finnhub, then biquote. Returns [] when every provider is
-    unavailable (no key + no package) or returns nothing - the caller
-    treats that as "keep the cache" rather than an error. Never raises;
-    one warning per failing provider.
+    Tries the keyless biquote first, then the keyed Finnhub, so a working
+    biquote costs no Finnhub request at all. Returns [] when every
+    provider is unavailable (no package + no key) or returns nothing - the
+    caller treats that as "keep the cache" rather than an error. Never
+    raises; one warning per failing provider.
     """
-    providers = (("finnhub", fetch_calendar),
-                 ("biquote", fetch_calendar_biquote))
+    providers = (("biquote", fetch_calendar_biquote),
+                 ("finnhub", fetch_calendar))
     for label, fetch in providers:
         try:
             events = fetch()
         except Exception as exc:  # noqa: BLE001 - try the next provider
-            _log(f"{label} calendar unavailable: {exc}")
+            _log_once(f"{label} calendar unavailable: {exc}")
             continue
         if events:
             return events
-        _log(f"{label} calendar returned no events")
+        _log_once(f"{label} calendar returned no events")
     return []
 
 
@@ -324,10 +342,12 @@ def fetch_10y():
 def refresh_if_stale():
     """Refresh the cache when the last fetch is older than the interval.
 
+    Returns True when a fetch ran, False when the call was inside the window.
+
     Never raises. The calendar is fetched through fetch_calendar_any(),
-    which walks the provider chain (Finnhub -> biquote) and needs no
-    particular key: on this install Finnhub has no usable access, so
-    biquote is what populates the cache.
+    which walks the provider chain (biquote -> Finnhub) and needs no
+    particular key: on this install the keyless biquote answers and
+    populates the cache, so the unentitled Finnhub branch is not called.
 
     When every provider comes back empty the in-memory cache is replaced
     with the last rows saved in the news table; if that is empty too, the
@@ -340,8 +360,13 @@ def refresh_if_stale():
     global _last_good_calendar_at
 
     now = time.time()
-    # Stamp before fetching so a slow/failing provider cannot be retried
-    # on every call within the window.
+    # The interval is the whole reason this function exists, and it is read
+    # here, not only written. The desk calls it on a 5-minute timer: ungated,
+    # every one of those calls paid for a doomed Finnhub request and printed
+    # its warning. Stamping before fetching also keeps a slow or failing
+    # provider from being retried on every call within the window.
+    if now - _last_calendar_fetch < FETCH_INTERVAL_MIN * 60:
+        return False
     _last_calendar_fetch = now
 
     events = fetch_calendar_any()
@@ -354,6 +379,7 @@ def refresh_if_stale():
 
     _dxy = fetch_dxy()
     _teny = fetch_10y()
+    return True
 
 
 def calendar_available():

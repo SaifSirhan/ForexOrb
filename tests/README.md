@@ -317,6 +317,44 @@ What it pins, in the order the risk sits:
   "forward" fills and the six-month sample silently becomes the in-sample table
   again.
 
+## `test_events.py` — the calendar context layer's cadence
+
+    python tests/test_events.py    # 11 checks
+
+Hermetic: `fetch_calendar_any`/`fetch_dxy`/`fetch_10y`/`_save_calendar`/
+`_load_cached` are all stubbed, so nothing here reaches the network or
+`logs/forex.db`. The suite exists because of a measured console symptom: the desk
+printed `[events] finnhub calendar unavailable: calendar HTTP 403` on every 5-minute
+news tick. That 403 is a fact about this install — the key is present (40 chars)
+and `calendar/economic` is not entitled to it, which is why the keyless biquote
+branch is what fills the cache (measured: 7 gold-relevant rows, ADP 2026-12-02,
+NFP and Unemployment 2026-12-04). Three fixes, each pinned by the mutation that
+removes it:
+
+- `refresh_if_stale` now honours `FETCH_INTERVAL_MIN`. Before the fix,
+  `_last_calendar_fetch` was **write-only** — no reader, so the function fetched
+  on every call and the desk's 300 s timer outran a 30 min interval by six.
+  Removing the gate fails `test_the_first_call_fetches_and_the_window_blocks_the_rest`
+  ("a call inside the interval fetched again") and
+  `test_quotes_are_skipped_with_the_calendar` (`(3, 3)` instead of `(1, 1)`).
+- `_log_once` makes an identically-failing provider print once per process.
+  Reverting it fails `test_a_repeated_provider_failure_prints_one_line`
+  ("the failure printed 5 times").
+- The chain asks biquote before Finnhub, so a healthy keyless provider costs no
+  keyed request at all. Reverting the order fails three checks —
+  `test_biquote_answers_first_and_finnhub_is_never_asked`,
+  `test_the_keyed_provider_is_only_asked_when_biquote_misses` and
+  `test_a_repeated_provider_failure_prints_one_line` — which is the point: the
+  order is behaviour, not preference.
+
+Also pinned: an answer from the first provider short-circuits the chain with no
+output at all, a raise in every provider returns `[]` instead of escaping, an
+empty result keeps the cached rows and does **not** overwrite the news table,
+`calendar_available()` is fail-closed before any answer and after
+`2 × FETCH_INTERVAL_MIN`, and `test_the_news_timer_is_faster_than_the_fetch_interval`
+records the relationship the gate depends on (source-level read of
+`NEWS_REFRESH_MS` in `gui.py`).
+
 ## `test_runtime.py` — one collection pass
 
     python tests/test_runtime.py   # 14 checks
